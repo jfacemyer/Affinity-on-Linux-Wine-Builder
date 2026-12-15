@@ -49,6 +49,12 @@ CROSSCFLAGS="${CROSSCFLAGS:--O2 -std=gnu17 -pipe -Wno-discarded-qualifiers -Wno-
 CROSSCXXFLAGS="${CROSSCXXFLAGS:--O2 -std=gnu17 -pipe -Wno-discarded-qualifiers -Wno-format -Wno-maybe-uninitialized -Wno-misleading-indentation}"
 CROSSLDFLAGS="${CROSSLDFLAGS:--Wl,-O1}"
 
+# Host libraries that run on glibc 2.35 (Ubuntu 22.04, Mint 21, Debian 12):
+# _GNU_SOURCE makes glibc 2.38+ redirect strtol and the scanf family to C23
+# symbols those releases lack, whatever -std says. glibc235.h binds them to
+# the older ones.
+CFLAGS="$CFLAGS -include $SCRIPT_DIR/glibc235.h"
+
 export CFLAGS CROSSCFLAGS CROSSCXXFLAGS CROSSLDFLAGS
 
 # Print header
