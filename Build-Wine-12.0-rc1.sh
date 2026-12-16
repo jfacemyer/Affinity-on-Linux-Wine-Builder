@@ -333,6 +333,17 @@ if [ -d "nls" ] && [ -f "nls/Makefile" ]; then
   make -C nls install >>wine-install.log 2>&1 || echo -e "${YELLOW}⚠ Warning: Failed to install nls${NC}"
 fi
 
+# A combined Windows.winmd from Wine's own WinRT IDL, for .NET programs that
+# use WinRT (Affinity's document handoff and Canva sign-in). Installed beside
+# Wine's per-namespace files but not listed in wine.inf: those would shadow
+# it, so the prefix setup places it and moves them aside.
+echo -e "${CYAN}Generating Windows.winmd...${NC}"
+if ! python3 "$SCRIPT_DIR/make-windows-winmd.py" "$WINE_SRC_DIR" "$(pwd)" \
+    "$INSTALL_PREFIX/share/wine/winmd/Windows.winmd"; then
+  echo -e "${RED}${BOLD}❌ ERROR: Failed to generate Windows.winmd${NC}"
+  exit 1
+fi
+
 echo -e "${GREEN}✓${NC} Wine installed successfully"
 echo ""
 

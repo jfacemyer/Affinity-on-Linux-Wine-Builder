@@ -36,7 +36,7 @@ jobs:
         run: |
           dnf install -y -q --skip-unavailable \
             make gcc gcc-c++ flex bison autoconf automake libtool \
-            pkg-config diffutils patch which \
+            pkg-config diffutils patch which python3 \
             freetype-devel fontconfig-devel \
             libX11-devel libXext-devel \
             libXxf86vm-devel libXrandr-devel libXcursor-devel \
