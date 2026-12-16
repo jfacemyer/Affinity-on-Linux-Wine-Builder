@@ -1,0 +1,55 @@
+From 814486d889ae683649931b5839b8ebf922d5361d Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 08:06:25 -0500
+Subject: [PATCH 180/181] win32u: Show the arrow over a process's windows until
+ it sets a cursor.
+
+A window's thread is sent its current cursor when the pointer enters the
+window. A process that has never called SetCursor has none, so the X
+window got an empty cursor and the pointer vanished over the windows of an
+application still starting up, until it answered WM_SETCURSOR. Windows
+keeps a visible cursor meanwhile, as NtUserGetCursor already reflects. A
+cursor hidden with ShowCursor stays hidden.
+---
+ dlls/win32u/cursoricon.c | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/dlls/win32u/cursoricon.c b/dlls/win32u/cursoricon.c
+index 1dfcb6e238173628d160913244def17a7c6c2114..4590a7b6eaca1d1d7cf70a734a523eea55e7fef2 100644
+--- a/dlls/win32u/cursoricon.c
++++ b/dlls/win32u/cursoricon.c
+@@ -76,9 +76,31 @@ static struct cursoricon_object *get_icon_ptr( HICON handle )
+     return obj;
+ }
+ 
++static int get_cursor_show_count(void)
++{
++    int count = 0;
++
++    SERVER_START_REQ( set_cursor )
++    {
++        req->flags = 0;
++        if (!wine_server_call( req )) count = reply->prev_count;
++    }
++    SERVER_END_REQ;
++    return count;
++}
++
+ BOOL process_wine_setcursor( HWND hwnd, HWND window, HCURSOR handle )
+ {
+     TRACE( "hwnd %p, window %p, hcursor %p\n", hwnd, window, handle );
++
++    /* A process that has never set a cursor has not answered WM_SETCURSOR
++     * yet, typically because it is still starting up. Windows keeps a
++     * visible cursor over its windows meanwhile; an empty one made the
++     * pointer vanish over them until the application caught up. A cursor
++     * hidden with ShowCursor stays hidden. */
++    if (!handle && !ReadNoFence( &has_set_cursor ) && get_cursor_show_count() >= 0)
++        handle = LoadImageW( NULL, (LPCWSTR)IDC_ARROW, IMAGE_CURSOR, 0, 0, LR_SHARED | LR_DEFAULTSIZE );
++
+     user_driver->pSetCursor( window, handle );
+     return TRUE;
+ }
+-- 
+2.56.1
+

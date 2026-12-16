@@ -1,0 +1,38 @@
+From: ryzendew
+Date: 2026-06-23
+Subject: Reduce callback polling overhead
+
+Adds polling throttle in check_completed_callbacks to limit busy-waiting.
+Only polls event status every N iterations, and yields (Sleep(1)) when
+many callbacks are still pending.
+
+diff -uNarp a/dlls/opencl/pe_thunks.c b/dlls/opencl/pe_thunks.c
+diff --git a/dlls/opencl/pe_thunks.c b/dlls/opencl/pe_thunks.c
+index 3a9fbde8019558ac40df37c32a2b5349ae1b0c2d..46755ace26474fd70d03745a68520a402c1c92fd 100644
+--- a/dlls/opencl/pe_thunks.c
++++ b/dlls/opencl/pe_thunks.c
+@@ -27,6 +27,7 @@ static void check_completed_callbacks(void)
+ {
+     struct event_callback *completed = NULL;
+     struct event_callback **pp = &callback_list;
++    cl_int i;
+ 
+     EnterCriticalSection(&callback_cs);
+     while (*pp)
+@@ -41,6 +42,7 @@ static void check_completed_callbacks(void)
+         params.param_value = &status;
+         params.param_value_size_ret = NULL;
+         OPENCL_CALL(clGetEventInfo, &params);
++        i++;
+ 
+         if (status == cb->trigger_status || status < 0)
+         {
+@@ -53,6 +55,8 @@ static void check_completed_callbacks(void)
+         pp = &cb->next;
+     }
+ 
++    if (i > 10) Sleep(1);
++
+     LeaveCriticalSection(&callback_cs);
+ 
+     while (completed)

@@ -1,0 +1,89 @@
+
+Remove the line dlls/dxcore/tests in configure and configure.ac
+Downgrade the dlls/dxcore folder to Wine 10.8 dlls/dxcore
+
+
+diff -uNarp a/configure b/configure
+diff --git a/configure b/configure
+index 21a2858677f05d0eaf3db71f182670d261b7e968..9f34c94c39582ff5a8b8f22d5995127d9495dc2f 100755
+--- a/configure
++++ b/configure
+@@ -22339,7 +22339,6 @@ wine_fn_config_makefile dlls/dwrite enable_dwrite
+ wine_fn_config_makefile dlls/dwrite/tests enable_tests
+ wine_fn_config_makefile dlls/dx8vb enable_dx8vb
+ wine_fn_config_makefile dlls/dxcore enable_dxcore
+-wine_fn_config_makefile dlls/dxcore/tests enable_tests
+ wine_fn_config_makefile dlls/dxdiagn enable_dxdiagn
+ wine_fn_config_makefile dlls/dxdiagn/tests enable_tests
+ wine_fn_config_makefile dlls/dxgi enable_dxgi
+diff --git a/configure.ac b/configure.ac
+index 6f05453050ce605c4bfe779a3e2a4ad07bd79e31..29985637e0e482320399ee78ce2790a4ac09640b 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -2689,7 +2689,6 @@ WINE_CONFIG_MAKEFILE(dlls/dwrite)
+ WINE_CONFIG_MAKEFILE(dlls/dwrite/tests)
+ WINE_CONFIG_MAKEFILE(dlls/dx8vb)
+ WINE_CONFIG_MAKEFILE(dlls/dxcore)
+-WINE_CONFIG_MAKEFILE(dlls/dxcore/tests)
+ WINE_CONFIG_MAKEFILE(dlls/dxdiagn)
+ WINE_CONFIG_MAKEFILE(dlls/dxdiagn/tests)
+ WINE_CONFIG_MAKEFILE(dlls/dxgi)
+diff --git a/dlls/dxcore/Makefile.in b/dlls/dxcore/Makefile.in
+index 7c7e60f0969c32fb0c1fee175af33abd89fc3d81..efee290e914d45e40ef3fefcac91e10ad1af42b5 100644
+--- a/dlls/dxcore/Makefile.in
++++ b/dlls/dxcore/Makefile.in
+@@ -1,5 +1,6 @@
+-MODULE  = dxcore.dll
+-IMPORTS = wined3d
++MODULE = dxcore.dll
++
++EXTRADLLFLAGS = -Wb,--prefer-native
+ 
+ SOURCES = \
+-	dxcore.c
++	main.c
+diff --git a/dlls/dxcore/main.c b/dlls/dxcore/main.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcc294d04fa2cef2e5ebb07e9682fa70c52aa813
+--- /dev/null
++++ b/dlls/dxcore/main.c
+@@ -0,0 +1,28 @@
++/*
++ * Copyright (C) 2023 Mohamad Al-Jaf
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "dxcore.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(dxcore);
++
++HRESULT WINAPI DXCoreCreateAdapterFactory( REFIID riid, void **ppv )
++{
++    FIXME( "riid %s, ppv %p stub!\n", debugstr_guid(riid), ppv );
++    return E_NOINTERFACE;
++}
+diff --git a/dlls/dxcore/tests/Makefile.in b/dlls/dxcore/tests/Makefile.in
+deleted file mode 100644
+index ff4341fc8945a9d83a8240726e83ca10faf48e5c..0000000000000000000000000000000000000000
+--- a/dlls/dxcore/tests/Makefile.in
++++ /dev/null
+@@ -1,5 +0,0 @@
+-TESTDLL = dxcore.dll
+-IMPORTS = user32 uuid
+-
+-SOURCES = \
+-	dxcore.c

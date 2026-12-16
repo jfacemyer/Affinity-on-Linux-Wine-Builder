@@ -1,0 +1,89 @@
+From f944971263948e153abac509afe4871c19bc1633 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:26:01 -0500
+Subject: [PATCH] win32u: Keep a maximized window's frame out of its visible
+ rect.
+
+A maximized window is larger than its monitor by its frame, which hangs
+over the monitor's edges. The host window then asks for that size too.
+KWin grants it, so 4 pixels of Affinity show on the next monitor; xfwm4,
+Muffin and other window managers keep the window on the monitor instead,
+and winex11 ignores that answer for a window that covers the monitor, so
+the host window and the Win32 window disagree by the frame width.
+
+Clip the visible rect of a maximized window to the monitor's work area,
+or to the monitor if the client area reaches past the work area, as long
+as the client area stays inside it. The host window then covers exactly
+what Windows shows, and the window manager has nothing to correct.
+---
+ dlls/win32u/window.c | 42 ++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 5850af618c61365024f62f8b43101b8c662051a5..bf8441c775029d87ae1202841dedc03eb9ae54c2 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2195,13 +2195,12 @@ done:
+ }
+ 
+ 
+-static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )
++static RECT get_decorated_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )
+ {
+     UINT dpi = get_dpi_for_window( hwnd );
+     UINT style_mask, ex_style_mask;
+     RECT visible_rect, rect = {0};
+ 
+-    if (get_present_rect( hwnd, &rect, get_thread_dpi() )) return rect;
+     if (IsRectEmpty( &rects->window ) || EqualRect( &rects->window, &rects->client ) || shaped || !decorated_mode) return rects->window;
+     if (!user_driver->pGetWindowStyleMasks( hwnd, style, ex_style, &style_mask, &ex_style_mask )) return rects->window;
+     if (!adjust_window_rect( &rect, style & style_mask, FALSE, ex_style & ex_style_mask, dpi )) return rects->window;
+@@ -2225,6 +2224,45 @@ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style,
+ }
+ 
+ 
++/* A maximized window is larger than its monitor by its frame, which Windows lets hang over the
++ * monitor's edges. Keep that part out of the visible rect, so the host window covers the monitor
++ * and no more: window managers either show the overhang on the next monitor or refuse it, and
++ * then the host window and the window's own idea of its size disagree. */
++static RECT clip_maximized_visible_rect( UINT style, const struct window_rects *rects, RECT visible_rect )
++{
++    MONITORINFO info;
++    RECT clipped, area;
++    UINT i;
++
++    if (!(style & WS_MAXIMIZE) || (style & WS_MINIMIZE)) return visible_rect;
++    info = monitor_info_from_rect( rects->window, get_thread_dpi() );
++    if (info.cbSize != sizeof(info)) return visible_rect;
++
++    for (i = 0; i < 2; i++)
++    {
++        area = i ? info.rcMonitor : info.rcWork;
++        if (!intersect_rect( &clipped, &visible_rect, &area )) continue;
++        /* only take away the frame: the client area must stay visible */
++        if (rects->client.left < clipped.left || rects->client.top < clipped.top ||
++            rects->client.right > clipped.right || rects->client.bottom > clipped.bottom) continue;
++        if (EqualRect( &clipped, &visible_rect )) return visible_rect;
++        TRACE( "rects %s, maximized visible_rect %s -> %s\n", debugstr_window_rects( rects ),
++               wine_dbgstr_rect( &visible_rect ), wine_dbgstr_rect( &clipped ) );
++        return clipped;
++    }
++    return visible_rect;
++}
++
++static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )
++{
++    RECT rect;
++
++    if (get_present_rect( hwnd, &rect, get_thread_dpi() )) return rect;
++    rect = get_decorated_visible_rect( hwnd, shaped, style, ex_style, rects );
++    return clip_maximized_visible_rect( style, rects, rect );
++}
++
++
+ static BOOL get_surface_rect( const RECT *visible_rect, RECT *surface_rect )
+ {
+     RECT virtual_rect = get_virtual_screen_rect( 0, MDT_RAW_DPI );
+-- 
+2.56.1
+

@@ -1,0 +1,57 @@
+From 5911f939313a090322773355a603e30c259ed2de Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:47:42 -0500
+Subject: [PATCH] comdlg32: Record a file chosen in the portal chooser in the
+ MRU lists.
+
+When GetOpenFileName or GetSaveFileName returns a file chosen in Wine's
+own dialog, FILEDLG95_OnOpen records its folder in LastVisitedMRU and,
+since Wine 12.0, the file in OpenSavePidlMRU unless the caller passed
+OFN_DONTADDTORECENT. The portal path returned the file without either,
+so a choice made in the portal chooser was missing from both: Wine's
+dialog, when it is used, did not open in that folder next time or list
+that file in its file name history.
+
+Record the file the same way when the portal returns a single file.
+Like FILEDLG95_OnOpen, a multiple selection is not recorded.
+---
+ dlls/comdlg32/filedlg.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/dlls/comdlg32/filedlg.c b/dlls/comdlg32/filedlg.c
+index 5d70599ccbbb45893c6817aa1ce71c616a6f1645..d482bc0adf5e3f86b98e90244d98e038dc2598ac 100644
+--- a/dlls/comdlg32/filedlg.c
++++ b/dlls/comdlg32/filedlg.c
+@@ -4705,6 +4705,16 @@ static enum portal_policy get_portal_policy(void)
+     return PORTAL_POLICY_AUTO;
+ }
+ 
++/* Record a file chosen in the portal chooser as FILEDLG95_OnOpen records one
++ * chosen in Wine's dialog: the folder in LastVisitedMRU, which Wine's dialog
++ * opens in next time, and the file in OpenSavePidlMRU. */
++static void portal_save_mru(const OPENFILENAMEW *ofn, const WCHAR *path)
++{
++    if (!wcschr(path, '\\')) return;
++    FILEDLG95_MRU_save_filename(path);
++    if (!(ofn->Flags & OFN_DONTADDTORECENT)) mru_save_opensave_pidl(path);
++}
++
+ static BOOL should_use_portal(const OPENFILENAMEW *ofn)
+ {
+     enum portal_policy policy;
+@@ -4835,6 +4845,7 @@ BOOL WINAPI GetOpenFileNameW(OPENFILENAMEW *ofn)
+                     const WCHAR *ext = PathFindExtensionW(ofn->lpstrFile);
+                     ofn->nFileOffset = filepart ? (filepart - ofn->lpstrFile) : 0;
+                     ofn->nFileExtension = (*ext) ? (ext - ofn->lpstrFile) + 1 : 0;
++                    portal_save_mru(ofn, ofn->lpstrFile);
+                 }
+                 TRACE("Returning TRUE from portal path\n");
+                 ret = TRUE;
+@@ -5058,6 +5069,7 @@ BOOL WINAPI GetSaveFileNameW(
+             if (ofn->lpstrFile && lstrlenW(params.result_path) + 1 <= ofn->nMaxFile)
+             {
+                 lstrcpyW(ofn->lpstrFile, params.result_path);
++                portal_save_mru(ofn, ofn->lpstrFile);
+                 TRACE("Returning TRUE from portal save path\n");
+                 ret = TRUE;
+             }

@@ -1,0 +1,124 @@
+From 22c4ed11bf2b12ecaedef9059d2c877a353d7a0a Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:00:00 -0500
+Subject: [PATCH] win32u, winex11: Do not decorate a maximized window clipped
+ to its monitor.
+
+The maximized visible rect clip (0174) made the visible rect differ from the
+window rect for windows that draw their own frame, and winex11 takes any such
+difference as a frame for the window manager to draw. Every maximize then
+asked the window manager for a title bar and border, and KWin added them for
+a moment, which left Affinity placed below its panel and drawn shorter than
+its monitor. Ask for decorations only when the client area fits inside the
+frame, as win32u decides in get_decorated_visible_rect().
+
+Also clip each edge to the work area or to the client area, whichever
+reaches further, instead of falling back to the whole monitor: X11 has one
+work area for the whole desktop, so the window manager may give a window
+more than Win32's work area on a monitor with a smaller panel.
+---
+ dlls/win32u/window.c      | 38 ++++++++++++++++++++++----------------
+ dlls/winex11.drv/window.c | 29 ++++++++++++++++++++++++++++-
+ 2 files changed, 50 insertions(+), 17 deletions(-)
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index bf8441c775029d87ae1202841dedc03eb9ae54c2..71e65547d2f1b33a3303328b0c44d71d088fd201 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2227,30 +2227,36 @@ static RECT get_decorated_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT
+ /* A maximized window is larger than its monitor by its frame, which Windows lets hang over the
+  * monitor's edges. Keep that part out of the visible rect, so the host window covers the monitor
+  * and no more: window managers either show the overhang on the next monitor or refuse it, and
+- * then the host window and the window's own idea of its size disagree. */
++ * then the host window and the window's own idea of its size disagree.
++ *
++ * Each edge is clipped to the work area, or to the client area where that reaches past the work
++ * area, but never past the monitor. The window manager may give a maximized window more than the
++ * work area Win32 knows: X11 only offers one work area for the whole desktop, so on a monitor with
++ * a smaller panel than another the window manager's own area is larger, and the window is then
++ * resized to it. */
+ static RECT clip_maximized_visible_rect( UINT style, const struct window_rects *rects, RECT visible_rect )
+ {
++    const RECT *client = &rects->client;
+     MONITORINFO info;
+-    RECT clipped, area;
+-    UINT i;
++    RECT clipped;
+ 
+     if (!(style & WS_MAXIMIZE) || (style & WS_MINIMIZE)) return visible_rect;
+     info = monitor_info_from_rect( rects->window, get_thread_dpi() );
+     if (info.cbSize != sizeof(info)) return visible_rect;
+ 
+-    for (i = 0; i < 2; i++)
+-    {
+-        area = i ? info.rcMonitor : info.rcWork;
+-        if (!intersect_rect( &clipped, &visible_rect, &area )) continue;
+-        /* only take away the frame: the client area must stay visible */
+-        if (rects->client.left < clipped.left || rects->client.top < clipped.top ||
+-            rects->client.right > clipped.right || rects->client.bottom > clipped.bottom) continue;
+-        if (EqualRect( &clipped, &visible_rect )) return visible_rect;
+-        TRACE( "rects %s, maximized visible_rect %s -> %s\n", debugstr_window_rects( rects ),
+-               wine_dbgstr_rect( &visible_rect ), wine_dbgstr_rect( &clipped ) );
+-        return clipped;
+-    }
+-    return visible_rect;
++    clipped.left   = max( visible_rect.left, max( info.rcMonitor.left, min( info.rcWork.left, client->left ) ) );
++    clipped.top    = max( visible_rect.top, max( info.rcMonitor.top, min( info.rcWork.top, client->top ) ) );
++    clipped.right  = min( visible_rect.right, min( info.rcMonitor.right, max( info.rcWork.right, client->right ) ) );
++    clipped.bottom = min( visible_rect.bottom, min( info.rcMonitor.bottom, max( info.rcWork.bottom, client->bottom ) ) );
++
++    /* only take away the frame: the client area must stay visible */
++    if (IsRectEmpty( &clipped ) || client->left < clipped.left || client->top < clipped.top ||
++        client->right > clipped.right || client->bottom > clipped.bottom)
++        return visible_rect;
++    if (EqualRect( &clipped, &visible_rect )) return visible_rect;
++    TRACE( "rects %s, maximized visible_rect %s -> %s\n", debugstr_window_rects( rects ),
++           wine_dbgstr_rect( &visible_rect ), wine_dbgstr_rect( &clipped ) );
++    return clipped;
+ }
+ 
+ static RECT get_visible_rect( HWND hwnd, BOOL shaped, UINT style, UINT ex_style, const struct window_rects *rects )
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 835c32213584201da5fe5cc0505a41d6efc2513a..18ff4ab8dbccf030c589697faf70ca5559180836 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -515,8 +515,35 @@ static unsigned long get_mwm_decorations_for_style( DWORD style, DWORD ex_style
+  */
+ static unsigned long get_mwm_decorations( struct x11drv_win_data *data, DWORD style, DWORD ex_style )
+ {
++    unsigned long decor = get_mwm_decorations_for_style( style, ex_style );
++    UINT style_mask = 0, ex_style_mask = 0;
++    RECT rect = {0}, visible;
++
+     if (EqualRect( &data->rects.window, &data->rects.visible )) return 0;
+-    return get_mwm_decorations_for_style( style, ex_style );
++    if (!(style & WS_MAXIMIZE)) return decor;
++
++    /* win32u clips a maximized window's visible rect to its monitor, also when the window draws
++     * its own frame. That is not a frame for the window manager to draw: as in win32u's
++     * get_decorated_visible_rect(), the window manager only draws the frame of a window whose
++     * client area fits inside it. */
++    if (decor & MWM_DECOR_TITLE) style_mask |= WS_CAPTION;
++    if (decor & MWM_DECOR_BORDER)
++    {
++        style_mask |= WS_DLGFRAME | WS_THICKFRAME;
++        ex_style_mask |= WS_EX_DLGMODALFRAME;
++    }
++    if (!NtUserAdjustWindowRect( &rect, style & style_mask, FALSE, ex_style & ex_style_mask,
++                                 NtUserGetDpiForWindow( data->hwnd ) ))
++        return decor;
++    visible = data->rects.window;
++    visible.left   -= rect.left;
++    visible.right  -= rect.right;
++    visible.top    -= rect.top;
++    visible.bottom -= rect.bottom;
++    if (data->rects.client.left < visible.left || data->rects.client.top < visible.top ||
++        data->rects.client.right > visible.right || data->rects.client.bottom > visible.bottom)
++        return 0;
++    return decor;
+ }
+ 
+ 
+-- 
+2.56.1
+

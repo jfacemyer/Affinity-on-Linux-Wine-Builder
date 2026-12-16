@@ -1,0 +1,741 @@
+From f19a150848ffa3bd35a1c69f672ed18437309817 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 13:14:41 -0500
+Subject: [PATCH] widl: Write a combined winmd the CLR can load whole.
+
+Compiling every Windows.* IDL as one module, which is how a single
+Windows.winmd for the whole API is made, exposed five faults that
+per-namespace files hide or survive:
+
+- add_version_attr_step1/step2 dereferenced a NULL attribute for any
+  type with a contract attribute but no version attribute (crash in
+  windows.media.devices and windows.devices.enumeration).
+
+- A write-only property (a propput with no propget, as CoreWindow's
+  ClosestInteractiveBounds) had no Property row, and add_propput_method
+  crashed looking for it. Create the row from the setter's argument.
+
+- Coded indexes were sized by the row count of one table, not of every
+  table the index can point to (ECMA-335 II.24.2.6). Past 2^(16 - tag
+  bits) rows in any of them the index must be four bytes; with the whole
+  API in one file TypeRef, TypeDef and MemberRef all cross that line,
+  and the CLR rejected every token with BadImageFormatException.
+
+- Parameterized interface templates were written without methods, so a
+  call through an instantiation (IAsyncOperation<StorageFile>::
+  put_Completed) had nothing to bind to: MissingMethodException. Write
+  their methods, with ELEMENT_TYPE_VAR for the template's parameters and
+  GENERICINST for generics instantiated over them, and their
+  non-generic required interfaces.
+
+- Parameterized delegate templates (AsyncOperationCompletedHandler<T>,
+  TypedEventHandler<TSender, TResult> and the rest) were not written at
+  all ("Unhandled type 16"). .NET creates one for every WinRT async
+  operation it awaits. Write them like delegates, with their generic
+  parameters.
+
+HRESULT in a signature is now Windows.Foundation.HResult, as in
+Microsoft's metadata; the CLR projects it to System.Exception and did
+not match IAsyncInfo::get_ErrorCode() while it was a plain int32.
+
+Wine's own per-namespace winmds change too: they validate clean, and a
+.NET program binds 76 of 183 WinRT references an application makes
+through them, against 49 before.
+---
+ tools/widl/metadata.c | 468 ++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 378 insertions(+), 90 deletions(-)
+
+diff --git a/tools/widl/metadata.c b/tools/widl/metadata.c
+index 05e06a1fcc604219dc7622af94c595b6ce1c5201..caccfe465be035547a641919a4bb94d76f7e3a95 100644
+--- a/tools/widl/metadata.c
++++ b/tools/widl/metadata.c
+@@ -605,6 +605,58 @@ static void serialize_table_idx( UINT idx, enum table target )
+     add_bytes( &tables_disk, (const BYTE *)&idx, size );
+ }
+ 
++/* A coded index (ECMA-335 II.24.2.6) is 4 bytes wide once any table it can
++ * point to has 2^(16 - tag bits) rows or more, not 2^16: its tag takes the low
++ * bits. Measuring only the table one row points to, as serialize_table_idx()
++ * does, gives a narrower column than the reader computes as soon as a file
++ * grows past those limits -- a combined Windows.winmd does (7412 MethodDefs
++ * against HasCustomAttribute's 2048), and every row after the first is then
++ * read from the wrong offset. */
++enum coded_index
++{
++    CODED_TYPEDEF_OR_REF,
++    CODED_HAS_CONSTANT,
++    CODED_HAS_CUSTOM_ATTRIBUTE,
++    CODED_HAS_SEMANTICS,
++    CODED_METHODDEF_OR_REF,
++    CODED_MEMBERREF_PARENT,
++    CODED_RESOLUTION_SCOPE,
++    CODED_CUSTOM_ATTRIBUTE_TYPE,
++    CODED_TYPE_OR_METHODDEF,
++};
++
++static const struct
++{
++    UINT bits;
++    enum table tables[24];  /* terminated by TABLE_MAX */
++} coded_indices[] =
++{
++    [CODED_TYPEDEF_OR_REF] = { 2, { TABLE_TYPEDEF, TABLE_TYPEREF, TABLE_TYPESPEC, TABLE_MAX } },
++    [CODED_HAS_CONSTANT] = { 2, { TABLE_FIELD, TABLE_PARAM, TABLE_PROPERTY, TABLE_MAX } },
++    [CODED_HAS_CUSTOM_ATTRIBUTE] = { 5, { TABLE_METHODDEF, TABLE_FIELD, TABLE_TYPEREF, TABLE_TYPEDEF, TABLE_PARAM,
++        TABLE_INTERFACEIMPL, TABLE_MEMBERREF, TABLE_MODULE, TABLE_DECLSECURITY, TABLE_PROPERTY, TABLE_EVENT,
++        TABLE_STANDALONESIG, TABLE_MODULEREF, TABLE_TYPESPEC, TABLE_ASSEMBLY, TABLE_ASSEMBLYREF, TABLE_FILE,
++        TABLE_EXPORTEDTYPE, TABLE_MANIFESTRESOURCE, TABLE_GENERICPARAM, TABLE_GENERICPARAMCONSTRAINT,
++        TABLE_METHODSPEC, TABLE_MAX } },
++    [CODED_HAS_SEMANTICS] = { 1, { TABLE_EVENT, TABLE_PROPERTY, TABLE_MAX } },
++    [CODED_METHODDEF_OR_REF] = { 1, { TABLE_METHODDEF, TABLE_MEMBERREF, TABLE_MAX } },
++    [CODED_MEMBERREF_PARENT] = { 3, { TABLE_TYPEDEF, TABLE_TYPEREF, TABLE_MODULEREF, TABLE_METHODDEF,
++        TABLE_TYPESPEC, TABLE_MAX } },
++    [CODED_RESOLUTION_SCOPE] = { 2, { TABLE_MODULE, TABLE_MODULEREF, TABLE_ASSEMBLYREF, TABLE_TYPEREF, TABLE_MAX } },
++    [CODED_CUSTOM_ATTRIBUTE_TYPE] = { 3, { TABLE_METHODDEF, TABLE_MEMBERREF, TABLE_MAX } },
++    [CODED_TYPE_OR_METHODDEF] = { 1, { TABLE_TYPEDEF, TABLE_METHODDEF, TABLE_MAX } },
++};
++
++static void serialize_coded_idx( UINT idx, enum coded_index kind )
++{
++    UINT i, size = sizeof(USHORT);
++
++    for (i = 0; coded_indices[kind].tables[i] != TABLE_MAX; i++)
++        if (current_winmd->tables[coded_indices[kind].tables[i]].count >> (16 - coded_indices[kind].bits))
++            size = sizeof(UINT);
++    add_bytes( &tables_disk, (const BYTE *)&idx, size );
++}
++
+ static enum table resolution_scope_to_table( UINT token )
+ {
+     switch (token & 0x3)
+@@ -628,16 +680,6 @@ static enum table typedef_or_ref_to_table( UINT token )
+     }
+ }
+ 
+-static enum table methoddef_or_ref_to_table( UINT token )
+-{
+-    switch (token & 0x1)
+-    {
+-    case 0: return TABLE_METHODDEF;
+-    case 1: return TABLE_MEMBERREF;
+-    default: assert( 0 );
+-    }
+-}
+-
+ static enum table memberref_parent_to_table( UINT token )
+ {
+     switch (token & 0x7)
+@@ -656,63 +698,6 @@ static UINT memberref_parent_to_row( UINT token )
+     return token >> 3;
+ }
+ 
+-static enum table has_constant_to_table( UINT token )
+-{
+-    switch (token & 0x3)
+-    {
+-    case 0: return TABLE_FIELD;
+-    case 1: return TABLE_PARAM;
+-    case 2: return TABLE_PROPERTY;
+-    default: assert( 0 );
+-    }
+-}
+-
+-static enum table has_customattribute_to_table( UINT token )
+-{
+-    switch (token & 0x1f)
+-    {
+-    case 0: return TABLE_METHODDEF;
+-    case 1: return TABLE_FIELD;
+-    case 2: return TABLE_TYPEREF;
+-    case 3: return TABLE_TYPEDEF;
+-    case 4: return TABLE_PARAM;
+-    case 5: return TABLE_INTERFACEIMPL;
+-    case 6: return TABLE_MEMBERREF;
+-    case 7: return TABLE_MODULE;
+-    case 9: return TABLE_PROPERTY;
+-    case 10: return TABLE_EVENT;
+-    case 11: return TABLE_STANDALONESIG;
+-    case 12: return TABLE_MODULEREF;
+-    case 13: return TABLE_TYPESPEC;
+-    case 14: return TABLE_ASSEMBLY;
+-    case 15: return TABLE_ASSEMBLYREF;
+-    case 16: return TABLE_FILE;
+-    case 17: return TABLE_EXPORTEDTYPE;
+-    case 18: return TABLE_MANIFESTRESOURCE;
+-    default: assert( 0 );
+-    }
+-}
+-
+-static enum table customattribute_type_to_table( UINT token )
+-{
+-    switch (token & 0x7)
+-    {
+-    case 2: return TABLE_METHODDEF;
+-    case 3: return TABLE_MEMBERREF;
+-    default: assert( 0 );
+-    }
+-}
+-
+-static enum table has_semantics_to_table( UINT token )
+-{
+-    switch (token & 0x1)
+-    {
+-    case 0: return TABLE_EVENT;
+-    case 1: return TABLE_PROPERTY;
+-    default: assert( 0 );
+-    }
+-}
+-
+ struct module_row
+ {
+     UINT generation;
+@@ -772,7 +757,7 @@ static void serialize_typeref_table( void )
+ 
+     for (i = 0; i < current_winmd->tables[TABLE_TYPEREF].count; i++)
+     {
+-        serialize_table_idx( row->scope, resolution_scope_to_table(row->scope) );
++        serialize_coded_idx( row->scope, CODED_RESOLUTION_SCOPE );
+         serialize_string_idx( row->name );
+         serialize_string_idx( row->namespace );
+         row++;
+@@ -824,7 +809,7 @@ static void serialize_typedef_table( void )
+         serialize_uint( row->flags );
+         serialize_string_idx( row->name );
+         serialize_string_idx( row->namespace );
+-        serialize_table_idx( row->extends, typedef_or_ref_to_table(row->extends) );
++        serialize_coded_idx( row->extends, CODED_TYPEDEF_OR_REF );
+         serialize_table_idx( row->fieldlist, TABLE_FIELD );
+         serialize_table_idx( row->methodlist, TABLE_METHODDEF );
+         row++;
+@@ -971,7 +956,7 @@ static void serialize_genericparam_table( void )
+         serialize_ushort( row->flags );
+         /* Owner uses a single tag bit (0 for TypeDef); verified against
+          * Microsoft's own winmds and System.Reflection.Metadata. */
+-        serialize_table_idx( row->owner, TABLE_TYPEDEF );
++        serialize_coded_idx( row->owner, CODED_TYPE_OR_METHODDEF );
+         serialize_string_idx( row->name );
+         row++;
+     }
+@@ -997,7 +982,7 @@ static void serialize_interfaceimpl_table( void )
+     for (i = 0; i < current_winmd->tables_idx[TABLE_INTERFACEIMPL].count; i++)
+     {
+         serialize_table_idx( row->class, TABLE_TYPEDEF );
+-        serialize_table_idx( row->interface, typedef_or_ref_to_table(row->interface) );
++        serialize_coded_idx( row->interface, CODED_TYPEDEF_OR_REF );
+         row++;
+     }
+ }
+@@ -1022,7 +1007,7 @@ static void serialize_memberref_table( void )
+ 
+     for (i = 0; i < current_winmd->tables[TABLE_MEMBERREF].count; i++)
+     {
+-        serialize_table_idx( row->class, memberref_parent_to_table(row->class) );
++        serialize_coded_idx( row->class, CODED_MEMBERREF_PARENT );
+         serialize_string_idx( row->name );
+         serialize_blob_idx( row->signature );
+         row++;
+@@ -1061,7 +1046,7 @@ static void serialize_constant_table( void )
+     {
+         serialize_byte( row->type );
+         serialize_byte( row->padding );
+-        serialize_table_idx( row->parent, has_constant_to_table(row->parent) );
++        serialize_coded_idx( row->parent, CODED_HAS_CONSTANT );
+         serialize_blob_idx( row->value );
+         row++;
+     }
+@@ -1106,8 +1091,8 @@ static void serialize_customattribute_table( void )
+ 
+     for (i = 0; i < current_winmd->tables_idx[TABLE_CUSTOMATTRIBUTE].count; i++)
+     {
+-        serialize_table_idx( row->parent, has_customattribute_to_table(row->parent) );
+-        serialize_table_idx( row->type, customattribute_type_to_table(row->type) );
++        serialize_coded_idx( row->parent, CODED_HAS_CUSTOM_ATTRIBUTE );
++        serialize_coded_idx( row->type, CODED_CUSTOM_ATTRIBUTE_TYPE );
+         serialize_blob_idx( row->value );
+         row++;
+     }
+@@ -1285,7 +1270,7 @@ static void serialize_event_table( void )
+     {
+         serialize_ushort( row->flags );
+         serialize_string_idx( row->name );
+-        serialize_table_idx( row->type, typedef_or_ref_to_table(row->type) );
++        serialize_coded_idx( row->type, CODED_TYPEDEF_OR_REF );
+         row++;
+     }
+ }
+@@ -1322,7 +1307,7 @@ static void serialize_methodsemantics_table( void )
+     {
+         serialize_ushort( row->semantics );
+         serialize_table_idx( row->method, TABLE_METHODDEF );
+-        serialize_table_idx( row->association, has_semantics_to_table(row->association) );
++        serialize_coded_idx( row->association, CODED_HAS_SEMANTICS );
+         row++;
+     }
+ }
+@@ -1348,8 +1333,8 @@ static void serialize_methodimpl_table( void )
+     for (i = 0; i < current_winmd->tables[TABLE_METHODIMPL].count; i++)
+     {
+         serialize_table_idx( row->class, TABLE_TYPEDEF );
+-        serialize_table_idx( row->body, methoddef_or_ref_to_table(row->body) );
+-        serialize_table_idx( row->declaration, methoddef_or_ref_to_table(row->declaration) );
++        serialize_coded_idx( row->body, CODED_METHODDEF_OR_REF );
++        serialize_coded_idx( row->declaration, CODED_METHODDEF_OR_REF );
+         row++;
+     }
+ }
+@@ -1692,6 +1677,17 @@ static const char *get_import( const char *name )
+ #define MAX_NAME        256
+ 
+ /* create a type reference if needed and store it in the base type */
++/* An HRESULT in a signature is Windows.Foundation.HResult, as in Microsoft's
++ * metadata; the CLR projects it as System.Exception. Encoded as a plain int32,
++ * IAsyncInfo::get_ErrorCode() matched no caller ("Method not found:
++ * 'System.Exception Windows.Foundation.IAsyncInfo.get_ErrorCode()'"). */
++static UINT hresult_ref;
++
++static BOOL is_hresult( const type_t *type )
++{
++    return type->name && !strcmp( type->name, "HRESULT" );
++}
++
+ static void create_typeref( type_t *type )
+ {
+     UINT namespace, assemblyref, scope;
+@@ -1700,6 +1696,17 @@ static void create_typeref( type_t *type )
+     type_t *base_type;
+ 
+     while (type_get_type( type ) == TYPE_POINTER) type = type_pointer_get_ref_type( type );
++    if (is_hresult( type ))
++    {
++        if (!hresult_ref)
++        {
++            namespace = add_string( "Windows.Foundation" );
++            assemblyref = add_assemblyref_row( 0x200, 0, namespace );
++            scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
++            hresult_ref = add_typeref_row( scope, add_string("HResult"), namespace );
++        }
++        return;
++    }
+     base_type = type_get_real_type( type );
+ 
+     if (base_type->md.ref) return;
+@@ -1892,6 +1899,77 @@ static UINT make_member_sig4( UINT token, UINT token2, BYTE *buf )
+     return len;
+ }
+ 
++/* The generic parameters of the template whose members are being written: a
++ * use of one of them in a signature is ELEMENT_TYPE_VAR and its position. */
++static const typeref_list_t *current_generic_params;
++
++static UINT generic_param_index( const type_t *param )
++{
++    const typeref_t *ref;
++    UINT i = 0;
++
++    if (current_generic_params) LIST_FOR_EACH_ENTRY( ref, current_generic_params, const typeref_t, entry )
++    {
++        if (ref->type == param || (ref->type->name && param->name && !strcmp( ref->type->name, param->name )))
++            return i;
++        i++;
++    }
++    fprintf( stderr, "Unknown generic parameter '%s'.\n", param->name );
++    exit( 1 );
++}
++
++/* A reference to an open generic type, Name`N, such as the
++ * AsyncOperationCompletedHandler`1 that IAsyncOperation<TResult> takes in
++ * put_Completed. tmpl is the template the parser registered. */
++static UINT create_generic_typeref( type_t *tmpl )
++{
++    const type_t *inner = tmpl->details.parameterized.type;
++    UINT scope, count = list_count( tmpl->details.parameterized.params );
++    char *name, *namespace_str;
++    const char *import_name;
++
++    if (tmpl->md.ref) return tmpl->md.ref;
++
++    name = strmake( "%s`%u", inner->name, count );
++    namespace_str = format_namespace( tmpl->namespace, "", ".", NULL, NULL );
++    if ((import_name = get_import( namespace_str )))
++        scope = resolution_scope( TABLE_ASSEMBLYREF, add_assemblyref_row( 0x200, 0, add_string(import_name) ) );
++    else
++        scope = resolution_scope( TABLE_MODULE, MODULE_ROW );
++    tmpl->md.ref = add_typeref_row( scope, add_string(name), add_string(namespace_str) );
++    free( name );
++    free( namespace_str );
++    return tmpl->md.ref;
++}
++
++/* The references a template member's signature needs: its own parameters
++ * need none, partly specialized generics need the open generic and their
++ * arguments, everything else what create_typeref() gives it. */
++static void create_template_typerefs( type_t *type )
++{
++    typeref_t *ref;
++
++    while (type_get_type_detect_alias( type ) == TYPE_POINTER) type = type_pointer_get_ref_type( type );
++    if (type_get_type_detect_alias( type ) == TYPE_ARRAY)
++    {
++        create_template_typerefs( type_array_get_element_type( type ) );
++        return;
++    }
++    switch (type->type_type)
++    {
++    case TYPE_PARAMETER:
++        return;
++    case TYPE_PARAMETERIZED_TYPE:
++        create_generic_typeref( type->details.parameterized.type );
++        if (type->details.parameterized.params)
++            LIST_FOR_EACH_ENTRY( ref, type->details.parameterized.params, typeref_t, entry )
++                create_template_typerefs( ref->type );
++        return;
++    default:
++        create_typeref( type );
++    }
++}
++
+ static UINT make_type_sig( const type_t *type, BYTE *buf )
+ {
+     UINT len = 0;
+@@ -1901,6 +1979,12 @@ static UINT make_type_sig( const type_t *type, BYTE *buf )
+         buf[0] = ELEMENT_TYPE_STRING;
+         return 1;
+     }
++    if (is_hresult( type ) && hresult_ref)
++    {
++        buf[len++] = ELEMENT_TYPE_VALUETYPE;
++        len += encode_int( typedef_or_ref(TABLE_TYPEREF, hresult_ref), buf + len );
++        return len;
++    }
+ 
+     type = type_get_real_type( type );
+ 
+@@ -1916,6 +2000,7 @@ static UINT make_type_sig( const type_t *type, BYTE *buf )
+         case TYPE_DELEGATE:
+         case TYPE_INTERFACE:
+         case TYPE_RUNTIMECLASS:
++        case TYPE_PARAMETERIZED_TYPE:
+             skip_byref = TRUE;
+             break;
+         default:
+@@ -1994,6 +2079,28 @@ static UINT make_type_sig( const type_t *type, BYTE *buf )
+         buf[len++] = map_basic_type( type_basic_get_type(type), type_basic_get_sign(type) );
+         break;
+ 
++    case TYPE_PARAMETER:
++        buf[len++] = ELEMENT_TYPE_VAR;
++        len += encode_int( generic_param_index( type ), buf + len );
++        break;
++
++    case TYPE_PARAMETERIZED_TYPE:
++    {
++        /* A generic used inside a template with that template's parameters,
++         * IAsyncOperation<TResult>'s AsyncOperationCompletedHandler<TResult>:
++         * an instantiation of the open generic over ELEMENT_TYPE_VARs. */
++        const typeref_list_t *params = type->details.parameterized.params;
++        const typeref_t *ref;
++
++        buf[len++] = ELEMENT_TYPE_GENERICINST;
++        buf[len++] = ELEMENT_TYPE_CLASS;
++        len += encode_int( typedef_or_ref(TABLE_TYPEREF, type->details.parameterized.type->md.ref), buf + len );
++        len += encode_int( list_count( params ), buf + len );
++        if (params) LIST_FOR_EACH_ENTRY( ref, params, const typeref_t, entry )
++            len += make_type_sig( ref->type, buf + len );
++        break;
++    }
++
+     default:
+         fprintf( stderr, "Unhandled type %u.\n", type_get_type( type ) );
+         exit( 1 );
+@@ -2064,6 +2171,23 @@ static UINT make_property_sig( const var_t *method, BYTE *buf, BOOL is_static )
+     return len;
+ }
+ 
++/* The property signature of a setter with no getter: the type of its value. */
++static UINT make_propput_property_sig( const var_t *method, BYTE *buf, BOOL is_static )
++{
++    const var_list_t *arg_list = type_function_get_args( method->declspec.type );
++    const var_t *arg;
++    UINT len = 3;
++
++    buf[0] = is_static ? SIG_TYPE_PROPERTY : SIG_TYPE_HASTHIS | SIG_TYPE_PROPERTY;
++    buf[1] = 0;
++    buf[2] = ELEMENT_TYPE_VOID;
++
++    if (arg_list && (arg = LIST_ENTRY( list_head( arg_list ), const var_t, entry )))
++        len = make_type_sig( arg->declspec.type, buf + 2 ) + 2;
++
++    return len;
++}
++
+ static UINT make_activation_sig( const var_t *method, BYTE *buf )
+ {
+     const var_t *arg;
+@@ -2210,7 +2334,9 @@ static void add_version_attr_step1( const type_t *type )
+     UINT assemblyref, scope, typeref, class;
+     attr_t *attr;
+ 
+-    if (!(attr = get_attr( type->attrs, ATTR_VERSION )) && is_attr( type->attrs, ATTR_CONTRACT )) return;
++    /* A type with neither a version nor a contract has no VersionAttribute
++     * to write; reading on would dereference the missing attribute. */
++    if (!(attr = get_attr( type->attrs, ATTR_VERSION ))) return;
+ 
+     assemblyref = add_assemblyref_row( 0x200, 0, add_string("Windows.Foundation") );
+     scope = resolution_scope( TABLE_ASSEMBLYREF, assemblyref );
+@@ -2226,7 +2352,7 @@ static void add_version_attr_step2( const type_t *type )
+     BYTE value[8];
+     const attr_t *attr;
+ 
+-    if (!(attr = get_attr( type->attrs, ATTR_VERSION )) && is_attr( type->attrs, ATTR_CONTRACT )) return;
++    if (!(attr = get_attr( type->attrs, ATTR_VERSION ))) return;
+ 
+     parent = has_customattribute( TABLE_TYPEDEF, type->md.def );
+     attr_type = customattribute_type( TABLE_MEMBERREF, attr->md_member );
+@@ -2760,6 +2886,13 @@ static void add_propput_method( const type_t *class, const type_t *iface, const
+     type->md.def = add_methoddef_row( flags, attrs, add_string(name), add_blob(sig, sig_size), paramlist );
+     free( name );
+ 
++    if (!propget)
++    {
++        property = class ? type->md.class_property : type->md.iface_property;
++        add_methodsemantics_row( METHOD_SEM_SETTER, type->md.def, has_semantics(TABLE_PROPERTY, property) );
++        return;
++    }
++
+     /* add propget method first if not already added */
+     if (class)
+     {
+@@ -2855,9 +2988,15 @@ static void add_property( type_t *class, type_t *iface, const var_t *method )
+     type_t *type = method->declspec.type;
+     BYTE sig[256];
+ 
+-    if (!is_attr( method->attrs, ATTR_PROPGET )) return;
+-
+-    sig_size = make_property_sig( method, sig, is_static_iface(class, iface) );
++    if (is_attr( method->attrs, ATTR_PROPPUT ))
++    {
++        /* A property with a setter and no getter (CoreWindow's
++         * ClosestInteractiveBounds) gets its row from the setter. */
++        if (find_propget_method( iface, method->name )) return;
++        sig_size = make_propput_property_sig( method, sig, is_static_iface(class, iface) );
++    }
++    else if (!is_attr( method->attrs, ATTR_PROPGET )) return;
++    else sig_size = make_property_sig( method, sig, is_static_iface(class, iface) );
+     if (class)
+     {
+         type->md.class_property = add_property_row( 0, add_string(method->name), add_blob(sig, sig_size) );
+@@ -2953,20 +3092,157 @@ static void add_interface_type_step2( type_t *type )
+  * never resolve to a TypeDef. Emit a minimal TypeDef: name with arity, the
+  * namespace, the generic parameters and the uuid/contract attributes. Methods
+  * are intentionally omitted; callers only need the type identity to bind. */
++static void add_template_method_typerefs( const type_t *iface )
++{
++    const statement_t *stmt;
++
++    STATEMENTS_FOR_EACH_FUNC( stmt, type_iface_get_stmts(iface) )
++    {
++        const var_list_t *arg_list = type_function_get_args( stmt->u.var->declspec.type );
++        const var_t *arg;
++
++        if (arg_list) LIST_FOR_EACH_ENTRY( arg, arg_list, const var_t, entry )
++        {
++            if (is_size_param( arg, arg_list )) continue;
++            create_template_typerefs( arg->declspec.type );
++        }
++    }
++}
++
+ static void add_pinterface_type_step1( type_t *type )
+ {
++    const type_t *iface = type->details.parameterized.type;
++    const typeref_list_t *require_list = type_iface_get_requires( iface );
++    const typeref_t *require;
++
+     add_contract_attr_step1( type );
+     add_uuid_attr_step1( type );
+     add_exclusiveto_attr_step1( type );
++
++    current_generic_params = type->details.parameterized.params;
++    add_template_method_typerefs( iface );
++    if (require_list) LIST_FOR_EACH_ENTRY( require, require_list, const typeref_t, entry )
++        if (require->type->type_type != TYPE_PARAMETERIZED_TYPE) create_typeref( require->type );
++    current_generic_params = NULL;
++}
++
++/* The methods of a template, as plain methods: the CLR binds a call through
++ * an instantiation (IAsyncOperation<StorageFile>::put_Completed) by name and
++ * signature against these MethodDefs, in this order, which is also the order
++ * of the vtable. Their Property and Event rows are left out: those would need
++ * TypeSpecs for their generic types, which widl does not write, and the
++ * runtime does not use them. */
++static void add_template_methods( type_t *type, const type_t *iface, BOOL delegate )
++{
++    const statement_t *stmt;
++
++    STATEMENTS_FOR_EACH_FUNC( stmt, type_iface_get_stmts(iface) )
++    {
++        const var_t *method = stmt->u.var;
++        UINT sig_size, paramlist, flags, attrs;
++        char *name;
++        BYTE sig[256];
++
++        if (delegate)
++        {
++            flags = METHOD_IMPL_RUNTIME;
++            attrs = METHOD_ATTR_SPECIALNAME | METHOD_ATTR_HIDEBYSIG | METHOD_ATTR_PUBLIC | METHOD_ATTR_VIRTUAL |
++                    METHOD_ATTR_NEWSLOT;
++            name = xstrdup( "Invoke" );
++        }
++        else
++        {
++            attrs = get_method_attrs( NULL, iface, method, &flags );
++            name = get_method_name( method );
++        }
++        sig_size = make_method_sig( method, sig, FALSE );
++        paramlist = add_method_params_step2( type_function_get_args(method->declspec.type) );
++        add_methoddef_row( flags, attrs, add_string(name), add_blob(sig, sig_size), paramlist );
++        free( name );
++        if (delegate) break;
++    }
++}
++
++static void add_genericparams( type_t *type )
++{
++    typeref_list_t *params = type->details.parameterized.params;
++    typeref_t *ref;
++    UINT number = 0;
++
++    if (params) LIST_FOR_EACH_ENTRY( ref, params, typeref_t, entry )
++    {
++        /* Owner uses a single tag bit (0 for TypeDef); this matches
++         * Microsoft's own winmds as read by System.Reflection.Metadata. */
++        add_genericparam_row( type->md.def << 1, number++, 0, add_string( ref->type->name ) );
++    }
++}
++
++/* Parameterized delegate templates, EventHandler<T> and the async completion
++ * handlers, were skipped ("Unhandled type 16"), so no file defined them and a
++ * caller that creates one -- .NET's AsTask() does for every WinRT async
++ * operation it awaits -- could not load the type. Written like a delegate,
++ * with its generic parameters. */
++static void add_pdelegate_type_step1( type_t *type )
++{
++    const type_t *delegate = type->details.parameterized.type;
++    UINT scope, typeref;
++
++    scope = resolution_scope( TABLE_ASSEMBLYREF, MSCORLIB_ROW );
++    typeref = add_typeref_row( scope, add_string("MulticastDelegate"), add_string("System") );
++    type->md.extends = typedef_or_ref( TABLE_TYPEREF, typeref );
++
++    add_contract_attr_step1( type );
++    add_uuid_attr_step1( type );
++
++    current_generic_params = type->details.parameterized.params;
++    add_template_method_typerefs( type_delegate_get_iface( delegate ) );
++    current_generic_params = NULL;
++}
++
++static void add_pdelegate_type_step2( type_t *type )
++{
++    static const BYTE sig_ctor[] = { SIG_TYPE_HASTHIS, 2, ELEMENT_TYPE_VOID, ELEMENT_TYPE_OBJECT, ELEMENT_TYPE_I };
++    const type_t *delegate = type->details.parameterized.type;
++    UINT count = list_count( type->details.parameterized.params ), flags, methoddef;
++    char *name, *namespace_str;
++
++    if (type->md.def) return;
++
++    name = strmake( "%s`%u", delegate->name, count );
++    namespace_str = format_namespace( type->namespace, "", ".", NULL, NULL );
++    type->md.name = add_string( name );
++    type->md.namespace = add_string( namespace_str );
++
++    flags = METHOD_ATTR_RTSPECIALNAME | METHOD_ATTR_SPECIALNAME | METHOD_ATTR_HIDEBYSIG | METHOD_ATTR_PRIVATE;
++    methoddef = add_methoddef_row( METHOD_IMPL_RUNTIME, flags, add_string(".ctor"),
++                                   add_blob(sig_ctor, sizeof(sig_ctor)), 0 );
++    add_param_row( 0, 1, add_string("object") );
++    add_param_row( 0, 2, add_string("method") );
++
++    current_generic_params = type->details.parameterized.params;
++    add_template_methods( type, type_delegate_get_iface( delegate ), TRUE );
++    current_generic_params = NULL;
++
++    type->md.def = add_typedef_row( TYPE_ATTR_PUBLIC | TYPE_ATTR_SEALED | TYPE_ATTR_UNKNOWN, type->md.name,
++                                    type->md.namespace, type->md.extends, 0, methoddef );
++    add_genericparams( type );
++
++    add_uuid_attr_step2( type );
++    add_contract_attr_step2( type );
++
++    free( name );
++    free( namespace_str );
+ }
+ 
+ static void add_pinterface_type_step2( type_t *type )
+ {
+     type_t *tmpl = type->details.parameterized.type;
+     typeref_list_t *params = type->details.parameterized.params;
++    const typeref_list_t *require_list = type_iface_get_requires( tmpl );
++    const typeref_t *require;
+     typeref_t *ref;
+     char *name, *namespace_str;
+-    UINT count = 0, number = 0;
++    UINT count = 0;
+     UINT flags = TYPE_ATTR_INTERFACE | TYPE_ATTR_ABSTRACT | TYPE_ATTR_UNKNOWN;
+ 
+     if (type->md.def) return;
+@@ -2980,14 +3256,19 @@ static void add_pinterface_type_step2( type_t *type )
+     type->md.namespace = add_string( namespace_str );
+     type->md.def = add_typedef_row( flags, type->md.name, type->md.namespace, 0, 0, 0 );
+ 
+-    if (params) LIST_FOR_EACH_ENTRY( ref, params, typeref_t, entry )
++    add_genericparams( type );
++
++    if (require_list) LIST_FOR_EACH_ENTRY( require, require_list, const typeref_t, entry )
+     {
+-        /* Owner tag is a single bit (0 for TypeDef); this matches Microsoft's
+-         * own winmds as read by System.Reflection.Metadata. */
+-        add_genericparam_row( type->md.def << 1, number++, 0,
+-                              add_string( ref->type->name ) );
++        /* A required generic instantiation would need a TypeSpec. */
++        if (require->type->type_type == TYPE_PARAMETERIZED_TYPE || !require->type->md.ref) continue;
++        add_interfaceimpl_row( type->md.def, typedef_or_ref( TABLE_TYPEREF, require->type->md.ref ) );
+     }
+ 
++    current_generic_params = params;
++    add_template_methods( type, tmpl, FALSE );
++    current_generic_params = NULL;
++
+     add_contract_attr_step2( type );
+     add_uuid_attr_step2( type );
+     add_exclusiveto_attr_step2( type );
+@@ -3881,6 +4162,9 @@ static void build_tables( const statement_list_t *stmt_list )
+             if (type->details.parameterized.type &&
+                 type->details.parameterized.type->type_type == TYPE_INTERFACE)
+                 add_pinterface_type_step1( type );
++            else if (type->details.parameterized.type &&
++                     type->details.parameterized.type->type_type == TYPE_DELEGATE)
++                add_pdelegate_type_step1( type );
+             else
+                 fprintf( stderr, "Unhandled type %u name '%s'.\n", type->type_type, type->name );
+             break;
+@@ -3925,6 +4209,9 @@ static void build_tables( const statement_list_t *stmt_list )
+             if (type->details.parameterized.type &&
+                 type->details.parameterized.type->type_type == TYPE_INTERFACE)
+                 add_pinterface_type_step2( type );
++            else if (type->details.parameterized.type &&
++                     type->details.parameterized.type->type_type == TYPE_DELEGATE)
++                add_pdelegate_type_step2( type );
+             break;
+         default:
+             break;
+@@ -4038,6 +4325,7 @@ static void init_winmd( struct winmd *winmd )
+     static const USHORT space = 0x20;
+ 
+     memset( winmd, 0, sizeof(*winmd) );
++    hresult_ref = 0;
+ 
+     add_string( "" );
+     add_userstring( NULL, 0 );
+-- 
+2.56.1
+

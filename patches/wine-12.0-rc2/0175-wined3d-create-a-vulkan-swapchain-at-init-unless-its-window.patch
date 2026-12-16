@@ -1,0 +1,61 @@
+From 5e6243b3820359c7717e03078f90ae2bba3297d6 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:26:11 -0500
+Subject: [PATCH] wined3d: Create a Vulkan swapchain at init unless its window
+ is layered.
+
+Patch 0054 left creating every Vulkan swapchain to its first present, so
+that a layered window WPF draws through UpdateLayeredWindow() does not
+get a Vulkan surface covering it. For every other window that broke
+resizing: when WPF resizes a window it creates a swapchain of the new
+size and releases the old one, and with the new swapchain's surface made
+only at its first present, a maximized or resized Affinity window drew
+its new layout for a frame or two and then its old size again, with the
+rest of the window black. Its controls still answered clicks at their new
+places, so the restore button, unseen, still worked.
+
+Defer the creation for layered windows only. Measured in Affinity on
+xfwm4 and KWin: maximize, restore and an edge resize each show the new
+layout; the File menu, a layered window, still draws.
+---
+ dlls/wined3d/swapchain.c | 24 ++++++++++++++++++------
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/wined3d/swapchain.c b/dlls/wined3d/swapchain.c
+index 1511e869d0ca4bdd40248736759426a7063f7896..bf3436c1addafa6e9ce3e8a5644b60608d56f8b2 100644
+--- a/dlls/wined3d/swapchain.c
++++ b/dlls/wined3d/swapchain.c
+@@ -2036,12 +2036,24 @@ HRESULT wined3d_swapchain_vk_init(struct wined3d_swapchain_vk *swapchain_vk, str
+         return hr;
+     }
+ 
+-    /* The Vulkan swapchain is created by the first present that needs it.
+-     * Creating it here attaches a Vulkan surface to the window even when the
+-     * application never presents through this swapchain: WPF, for example,
+-     * renders layered windows into a lockable back buffer, reads it back and
+-     * hands the pixels to UpdateLayeredWindow(). The unused surface can then
+-     * cover what the window shows. */
++    /* For a layered window the Vulkan swapchain is created by the first
++     * present that needs it. Creating it here attaches a Vulkan surface to the
++     * window even when the application never presents through this swapchain:
++     * WPF, for example, renders layered windows into a lockable back buffer,
++     * reads it back and hands the pixels to UpdateLayeredWindow(). The unused
++     * surface can then cover what the window shows.
++     *
++     * Any other window gets it now, as it did before. When WPF resizes a
++     * window it creates a swapchain of the new size and releases the old one;
++     * with the new swapchain's surface created only at its first present, a
++     * maximized WPF window went on drawing its old size into the new one, and
++     * only its first frames showed the new layout. */
++    if (!(GetWindowLongW(swapchain_vk->s.win_handle, GWL_EXSTYLE) & WS_EX_LAYERED)
++            && FAILED(hr = wined3d_swapchain_vk_create_vulkan_swapchain(swapchain_vk)))
++    {
++        /* Retried by the first present; until then, presents use GDI. */
++        WARN("Failed to create a Vulkan swapchain, hr %#lx.\n", hr);
++    }
+     return WINED3D_OK;
+ }
+ 
+-- 
+2.56.1
+

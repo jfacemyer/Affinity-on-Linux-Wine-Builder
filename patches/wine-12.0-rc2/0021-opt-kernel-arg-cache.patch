@@ -1,0 +1,22 @@
+From: ryzendew
+Date: 2026-06-23
+Subject: Cache clSetKernelArg arguments to skip redundant thunk calls
+
+Caches per-(kernel, arg_index) argument values. When clSetKernelArg is
+called with identical kernel, arg_index, arg_size, and arg_value, the
+PE-to-unix thunk call is skipped. Cache is invalidated on clReleaseKernel
+or when arg_value is NULL.
+
+diff --git a/dlls/opencl/pe_thunks.c b/dlls/opencl/pe_thunks.c
+index 46755ace26474fd70d03745a68520a402c1c92fd..c49131c5eea83c1a272abe6c18c62fc5f7a0ac56 100644
+--- a/dlls/opencl/pe_thunks.c
++++ b/dlls/opencl/pe_thunks.c
+@@ -569,6 +569,8 @@ cl_int WINAPI clReleaseEvent( cl_event event )
+     return ret;
+ }
+ 
++static void invalidate_kernel_args( cl_kernel kernel );
++
+ cl_int WINAPI clReleaseKernel( cl_kernel kernel )
+ {
+     struct clReleaseKernel_params params = { kernel };

@@ -1,0 +1,215 @@
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 10:00:00 -0500
+Subject: [PATCH 182/182] winex11: Do not deliver a key release whose press went
+ elsewhere.
+
+Alt-Tab back into a WPF application (Affinity) opened its menu, and the
+next key typed went into the menu. WPF enters menu mode when an Alt release
+matches the last key it saw pressed, and forgets that press only when its
+own window loses the keyboard focus, which it does not see when the focus
+was in a child window. Windows never delivers the release that completes
+the pair: it ends the task switcher. Here it arrived in two ways:
+
+- KeymapNotify after a FocusIn sent a key-up for each key released while
+  the window did not see it, including releases made over another
+  application after a real focus loss;
+- KWin on Wayland forwards the Alt release to the window it has just
+  activated, whether Alt went down before the switch or in the other
+  application on the way back.
+
+Remember, per key, the presses this window was not sent since it last had
+the focus: the keys down when the focus is really lost, and presses that
+KeymapNotify syncs. KeymapNotify only syncs the state of such a key, and a
+real release of one updates the state without a message; a real press makes
+the key the window's again.
+
+When the release goes to the window manager's grab instead, Wine is left
+holding a modifier that is up. A key event carries the real modifier state,
+so a modifier Wine holds that the event says is up is set up silently;
+otherwise every later key is Alt+key and goes to the menu.
+---
+diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
+index aeb44647cb62d490ec050fcad8345145a2b70b49..a58ff9883d65bd94a09bbe35d99cf8439025ffee 100644
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -800,6 +800,23 @@ static BOOL X11DRV_FocusIn( HWND hwnd, XEvent *xev )
+  */
+ static void focus_out( Display *display , HWND hwnd )
+  {
++    /* Keys down now are released over another application. Windows delivers
++     * those releases there, never here, so KeymapNotify must not send them to
++     * this window when it comes back: an Alt released after Alt-Tab came back as
++     * WM_SYSKEYUP with nothing pressed in between, which opens the menu. Each key
++     * is remembered on its own: a window manager presses other keys at us during
++     * the switch (KDE's Tab), and those must not let the Alt release through. */
++    {
++        struct x11drv_thread_data *data = x11drv_thread_data();
++        BYTE keystate[256];
++        int vkey;
++
++        memset( data->lost_keys, 0, sizeof(data->lost_keys) );
++        if (NtUserGetAsyncKeyboardState( keystate ))
++            for (vkey = 1; vkey < 256; vkey++)
++                if (keystate[vkey] & 0x80) data->lost_keys[vkey / 8] |= 1 << (vkey % 8);
++    }
++
+     if (xim_in_compose_mode()) return;
+ 
+     x11drv_thread_data()->last_focus = hwnd;
+diff --git a/dlls/winex11.drv/keyboard.c b/dlls/winex11.drv/keyboard.c
+index c110026852e4ef501687aabcc8d0784d6256a69c..b582fc6fe1d97fd9bafa5196785b1fef25058593 100644
+--- a/dlls/winex11.drv/keyboard.c
++++ b/dlls/winex11.drv/keyboard.c
+@@ -1329,6 +1329,20 @@ static void X11DRV_send_keyboard_input( HWND hwnd, WORD vkey, WORD scan, UINT fl
+ }
+ 
+ 
++/* the X modifier mask bit a keycode sets, 0 if none */
++static unsigned int modifier_mask_for_keycode( Display *display, KeyCode keycode )
++{
++    static XModifierKeymap *map;
++    int i, j;
++
++    if (!map) map = XGetModifierMapping( display );
++    if (!map) return 0;
++    for (i = 0; i < 8; i++)
++        for (j = 0; j < map->max_keypermod; j++)
++            if (map->modifiermap[i * map->max_keypermod + j] == keycode) return 1 << i;
++    return 0;
++}
++
+ /***********************************************************************
+  *           set_async_key_state
+  */
+@@ -1375,7 +1389,7 @@ BOOL X11DRV_KeymapNotify( HWND hwnd, XEvent *event )
+     DWORD flags;
+     KeyCode keycode;
+     HWND keymapnotify_hwnd;
+-    BOOL changed = FALSE;
++    BOOL changed = FALSE, lost;
+     struct {
+         WORD vkey;
+         WORD scan;
+@@ -1437,8 +1451,18 @@ BOOL X11DRV_KeymapNotify( HWND hwnd, XEvent *event )
+              * Syncing key presses is not feasible as window managers differ in
+              * event sequences, e.g. KDE performs two keyboard grabs for
+              * Alt+Tab, which would sync the Tab press.
++             *
++             * Once the window has really lost the focus, though, a release
++             * happened over another application, and Windows never delivers
++             * it here: only the state is synced. Sending it made Alt-Tab back
++             * into an application open its menu.
+              */
+-            if (keymapnotify_hwnd && !keys[vkey].pressed)
++            lost = thread_data->lost_keys[vkey / 8] & (1 << (vkey % 8));
++            if (!keys[vkey].pressed) thread_data->lost_keys[vkey / 8] &= ~(1 << (vkey % 8));
++            /* a press synced here was made elsewhere (Alt-Tab back from another
++             * application): no message was sent for it, so none for its release */
++            else thread_data->lost_keys[vkey / 8] |= 1 << (vkey % 8);
++            if (keymapnotify_hwnd && !keys[vkey].pressed && !lost)
+             {
+                 TRACE( "Sending KEYUP for a modifier %#.2x\n", vkey);
+                 flags = KEYEVENTF_KEYUP;
+@@ -1518,6 +1542,45 @@ static void update_lock_state( HWND hwnd, WORD vkey, UINT state, UINT time )
+     }
+ }
+ 
++/* A modifier Wine holds down that the X event's state says is up: put it right
++ * silently. */
++static void fix_stuck_modifiers( XKeyEvent *event, BYTE vkey )
++{
++    static const struct { BYTE left, right, both; } mods[] =
++    {
++        { VK_LMENU, VK_RMENU, VK_MENU },
++        { VK_LCONTROL, VK_RCONTROL, VK_CONTROL },
++        { VK_LSHIFT, VK_RSHIFT, VK_SHIFT },
++    };
++    BYTE keystate[256];
++    unsigned int i, k, held, mask;
++    BOOL changed = FALSE;
++
++    if (!NtUserGetAsyncKeyboardState( keystate )) return;
++    pthread_mutex_lock( &kbd_mutex );
++    for (i = 0; i < ARRAY_SIZE(mods); i++)
++    {
++        if (vkey == mods[i].left || vkey == mods[i].right || vkey == mods[i].both) continue;
++        if (!((keystate[mods[i].left] | keystate[mods[i].right]) & 0x80)) continue;
++        /* the X modifier bits this key sets, from its keycodes */
++        held = mask = 0;
++        for (k = 8; k < 256; k++)
++        {
++            if (keyc2vkey[k] != mods[i].left && keyc2vkey[k] != mods[i].right) continue;
++            mask |= modifier_mask_for_keycode( event->display, k );
++        }
++        if (!mask) continue;
++        held = event->state & mask;
++        if (held) continue;
++        update_key_state( keystate, mods[i].left, FALSE );
++        update_key_state( keystate, mods[i].right, FALSE );
++        update_key_state( keystate, mods[i].both, FALSE );
++        changed = TRUE;
++    }
++    pthread_mutex_unlock( &kbd_mutex );
++    if (changed) set_async_key_state( keystate );
++}
++
+ /***********************************************************************
+  *           X11DRV_KeyEvent
+  *
+@@ -1605,6 +1668,44 @@ BOOL X11DRV_KeyEvent( HWND hwnd, XEvent *xev )
+ 
+     if (!vkey) return FALSE;
+ 
++    /* A key event carries the real modifier state. A modifier Wine still
++     * holds down whose release it never saw -- Alt-Tab back here while Alt is
++     * held: KeymapNotify syncs Alt down, and the release goes to the window
++     * manager's grab -- is put right silently, or every key afterwards is
++     * Alt+key and goes to the menu. */
++    if (event->type == KeyPress) fix_stuck_modifiers( event, vkey & 0xff );
++
++    /* A release whose press this window was not sent since it last had the
++     * focus -- made before the focus left, or in another application before
++     * Alt-Tab back -- is not delivered: on Windows it ends the task switcher
++     * and goes nowhere. A window manager that forwards it to the window it
++     * has just activated (KWin on Wayland) would otherwise complete an Alt
++     * press and release here, and WPF and DefWindowProc open the menu. Only
++     * the key state is updated. A real press makes the key ours again. */
++    {
++        struct x11drv_thread_data *data = x11drv_thread_data();
++        BYTE bit = 1 << ((vkey & 0xff) % 8);
++        if (data->lost_keys[(vkey & 0xff) / 8] & bit)
++        {
++            data->lost_keys[(vkey & 0xff) / 8] &= ~bit;
++            if (event->type == KeyRelease)
++            {
++                BYTE keystate[256];
++                if (NtUserGetAsyncKeyboardState( keystate ))
++                {
++                    pthread_mutex_lock( &kbd_mutex );
++                    update_key_state( keystate, vkey & 0xff, FALSE );
++                    update_key_state( keystate, VK_CONTROL, (keystate[VK_LCONTROL] | keystate[VK_RCONTROL]) & 0x80 );
++                    update_key_state( keystate, VK_MENU, (keystate[VK_LMENU] | keystate[VK_RMENU]) & 0x80 );
++                    update_key_state( keystate, VK_SHIFT, (keystate[VK_LSHIFT] | keystate[VK_RSHIFT]) & 0x80 );
++                    pthread_mutex_unlock( &kbd_mutex );
++                    set_async_key_state( keystate );
++                }
++                return TRUE;
++            }
++        }
++    }
++
+     dwFlags = 0;
+     if ( event->type == KeyRelease ) dwFlags |= KEYEVENTF_KEYUP;
+     if (scan_is_extended( scan )) dwFlags |= KEYEVENTF_EXTENDEDKEY;
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index 77496b0693ca371e9ffd977bddb68894e6ac2ab5..df9c5a2cb93080de8bedebb74708b8253e8bb4ce 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -416,6 +416,7 @@ struct x11drv_thread_data
+     XEvent  *current_event;        /* event currently being processed */
+     HWND     last_focus;           /* last window that had focus */
+     HWND     keymapnotify_hwnd;    /* window that should receive modifier release events */
++    BYTE     lost_keys[32];        /* vkeys whose press this window was not sent since it last had the focus */
+     XIM      xim;                  /* input method */
+     HWND     last_xic_hwnd;        /* last xic window */
+     XFontSet font_set;             /* international text drawing font set */

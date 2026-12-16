@@ -1,0 +1,144 @@
+From 4486e6cc0a230b21b57979b1163329af056cad60 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:47:25 -0500
+Subject: [PATCH] d2d1: Compute arcs from the untransformed current point when
+ streaming a transformed path.
+
+d2d_path_geometry_transformed_stream() converts an arc to beziers from
+the current point and transforms the result, so the current point has
+to be in the path's own coordinates. For a figure that starts with an
+arc it was the already transformed start point, and within a run of
+arcs, which AddArc stores as one segment, every arc after the first
+was computed from the start of the run instead of the end of the arc
+before it. Either way the arcs came out in the wrong place in a
+geometry group built from a transformed path geometry.
+
+Keep the current point untransformed and advance it after each arc.
+---
+ dlls/d2d1/geometry.c   | 16 +++++++-----
+ dlls/d2d1/tests/d2d1.c | 56 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 66 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/d2d1/geometry.c b/dlls/d2d1/geometry.c
+index f9fb660744044c1d7896b7f0dda16701f1106055..60d582eb0840aef205ed51fdf0f52ea963df53e1 100644
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -7019,7 +7019,7 @@ static void d2d_path_geometry_transformed_stream(struct d2d_geometry *geometry,
+         const D2D_MATRIX_3X2_F *transform, ID2D1GeometrySink *sink)
+ {
+     unsigned int flags = 0;
+-    D2D1_POINT_2F point;
++    D2D1_POINT_2F point, begin;
+ 
+     for (size_t i = 0; i < geometry->u.path.figure_count; ++i)
+     {
+@@ -7034,8 +7034,11 @@ static void d2d_path_geometry_transformed_stream(struct d2d_geometry *geometry,
+         } s = { (struct d2d_segment *)figure->segments.data };
+         size_t size = 0;
+ 
+-        d2d_point_transform(&point, transform, figure->vertices[0].x, figure->vertices[0].y);
+-        ID2D1GeometrySink_BeginFigure(sink, point, figure->flags & D2D_FIGURE_FLAG_HOLLOW ?
++        /* "point" is the current point in untransformed coordinates: an arc
++         * is converted to beziers from it before the transform is applied. */
++        point = figure->vertices[0];
++        d2d_point_transform(&begin, transform, point.x, point.y);
++        ID2D1GeometrySink_BeginFigure(sink, begin, figure->flags & D2D_FIGURE_FLAG_HOLLOW ?
+                 D2D1_FIGURE_BEGIN_HOLLOW : D2D1_FIGURE_BEGIN_FILLED);
+ 
+         for (size_t j = 0; j < figure->segments.count; ++j)
+@@ -7072,8 +7075,9 @@ static void d2d_path_geometry_transformed_stream(struct d2d_geometry *geometry,
+                 case D2D_SEGMENT_TYPE_LINES:
+                     for (unsigned int k = 0; k < s.lines->count; ++k)
+                     {
+-                        d2d_point_transform(&point, transform, s.lines->points[k].x, s.lines->points[k].y);
+-                        ID2D1GeometrySink_AddLines(sink, &point, 1);
++                        D2D1_POINT_2F line_point;
++                        d2d_point_transform(&line_point, transform, s.lines->points[k].x, s.lines->points[k].y);
++                        ID2D1GeometrySink_AddLines(sink, &line_point, 1);
+                     }
+                     point = s.lines->points[s.lines->count-1];
+                     size = FIELD_OFFSET(struct d2d_segment_lines, points[s.lines->count]);
+@@ -7094,8 +7098,8 @@ static void d2d_path_geometry_transformed_stream(struct d2d_geometry *geometry,
+                         {
+                             ID2D1GeometrySink_AddLines(sink, points, 1);
+                         }
++                        point = arc->point;
+                     }
+-                    point = s.arcs->segments[s.arcs->count-1].point;
+                     size = FIELD_OFFSET(struct d2d_segment_arcs, segments[s.arcs->count]);
+                     break;
+                 default:
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index eb3c59491f75faee93e54b2b2ea43117aa91302b..ddd305e3cdb67a527ce02917ca1007a32004cc49 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -11571,6 +11571,7 @@ static void test_geometry_group(BOOL d3d11)
+ {
+     ID2D1TransformedGeometry *transformed_geometry;
+     struct d2d1_test_context ctx;
++    D2D1_ARC_SEGMENT arc;
+     ID2D1Geometry *geometries[2];
+     ID2D1GeometryGroup *group;
+     D2D1_MATRIX_3X2_F matrix;
+@@ -11674,6 +11675,61 @@ static void test_geometry_group(BOOL d3d11)
+     ID2D1TransformedGeometry_Release(transformed_geometry);
+ 
+     ID2D1PathGeometry_Release(path);
++
++    /* Group using a transformed geometry whose figure starts with arcs. The
++     * arcs must be computed from the untransformed start point, and each arc
++     * from the end of the one before it. */
++    hr = ID2D1Factory_CreatePathGeometry(ctx.factory, &path);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1PathGeometry_Open(path, &sink);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    set_point(&point, 0.0f, 0.0f);
++    ID2D1GeometrySink_BeginFigure(sink, point, D2D1_FIGURE_BEGIN_FILLED);
++    arc.size.width = arc.size.height = 10.0f;
++    arc.rotationAngle = 0.0f;
++    arc.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
++    arc.arcSize = D2D1_ARC_SIZE_SMALL;
++    set_point(&arc.point, 20.0f, 0.0f);
++    ID2D1GeometrySink_AddArc(sink, &arc);
++    set_point(&arc.point, 40.0f, 0.0f);
++    ID2D1GeometrySink_AddArc(sink, &arc);
++    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_OPEN);
++    hr = ID2D1GeometrySink_Close(sink);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID2D1GeometrySink_Release(sink);
++
++    hr = ID2D1PathGeometry_GetBounds(path, NULL, &rect);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    match = compare_rect(&rect, 0.0f, -10.0f, 40.0f, 0.0f, 2048);
++    ok(match, "Got unexpected rectangle {%.8e, %.8e, %.8e, %.8e}.\n",
++            rect.left, rect.top, rect.right, rect.bottom);
++
++    set_matrix_identity(&matrix);
++    translate_matrix(&matrix, 100.0f, 100.0f);
++    scale_matrix(&matrix, 2.0f, 4.0f);
++    hr = ID2D1Factory_CreateTransformedGeometry(ctx.factory, (ID2D1Geometry *)path, &matrix,
++            &transformed_geometry);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    hr = ID2D1TransformedGeometry_GetBounds(transformed_geometry, NULL, &rect);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    match = compare_rect(&rect, 100.0f, 60.0f, 180.0f, 100.0f, 2048);
++    ok(match, "Got unexpected rectangle {%.8e, %.8e, %.8e, %.8e}.\n",
++            rect.left, rect.top, rect.right, rect.bottom);
++
++    hr = ID2D1Factory_CreateGeometryGroup(ctx.factory, D2D1_FILL_MODE_ALTERNATE,
++            (ID2D1Geometry **)&transformed_geometry, 1, &group);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1GeometryGroup_GetBounds(group, NULL, &rect);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    match = compare_rect(&rect, 100.0f, 60.0f, 180.0f, 100.0f, 2048);
++    ok(match, "Got unexpected rectangle {%.8e, %.8e, %.8e, %.8e}.\n",
++            rect.left, rect.top, rect.right, rect.bottom);
++    ID2D1GeometryGroup_Release(group);
++
++    ID2D1TransformedGeometry_Release(transformed_geometry);
++    ID2D1PathGeometry_Release(path);
++
+     release_test_context(&ctx);
+ }
+ 

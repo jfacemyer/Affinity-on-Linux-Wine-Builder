@@ -1,0 +1,187 @@
+From 420aa89b1ee009c7f48c15761a0d03e24fb5825e Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:47:25 -0500
+Subject: [PATCH] comdlg32: Treat a portal chooser closed without a choice as a
+ cancel.
+
+The portal's Request::Response carries 0 for success, 1 when the user
+cancelled and 2 when "the user interaction was ended in some other
+way". Only 1 was treated as a cancel: 2, which a chooser closed other
+than with its Cancel button can report, became STATUS_INTERNAL_ERROR,
+and every caller took that for "no portal" and showed Wine's own
+dialog. The user closes the file chooser and is handed a second one.
+
+The same happened whenever the chooser ran but nothing usable came
+back: no URI, or one that could not be turned into a path. And in the
+item dialog the "portal not available" signal was E_FAIL, the very
+value an application's OnFileOk handler, or a failure to make a shell
+item from the chosen path, can also produce.
+
+Any Response is now an answer: code 0 is success, anything else a
+cancel. The callers fall back to Wine's dialog only when the portal
+could not show a chooser at all (no portal, a failed method call, a
+lost connection), and the item dialog says so with a flag of its own
+instead of overloading E_FAIL. A result too long for the caller's
+buffer is reported as before, without a second dialog.
+---
+ dlls/comdlg32/filedlg.c     | 12 +++++++----
+ dlls/comdlg32/itemdlg.c     | 40 +++++++++++++++++++++++++++----------
+ dlls/comdlg32/portal_dbus.c | 10 +++++++---
+ 3 files changed, 45 insertions(+), 17 deletions(-)
+
+diff --git a/dlls/comdlg32/filedlg.c b/dlls/comdlg32/filedlg.c
+index b2bd915dad58d956ac6cd5c03505270b8312f57b..5d70599ccbbb45893c6817aa1ce71c616a6f1645 100644
+--- a/dlls/comdlg32/filedlg.c
++++ b/dlls/comdlg32/filedlg.c
+@@ -4850,9 +4850,11 @@ BOOL WINAPI GetOpenFileNameW(OPENFILENAMEW *ofn)
+             }
+             /* Result paths freed below */
+         }
+-        else if (status == STATUS_CANCELLED)
++        else if (status == STATUS_CANCELLED || status == STATUS_SUCCESS)
+         {
+-            TRACE("Portal was cancelled, returning FALSE\n");
++            /* The chooser was shown and nothing usable came back; asking again
++             * with Wine's own dialog would be a second dialog for one request. */
++            TRACE("No file chosen from the portal (status 0x%08lx), returning FALSE\n", (long)status);
+         }
+         else
+         {
+@@ -5068,9 +5070,11 @@ BOOL WINAPI GetSaveFileNameW(
+                 return FALSE;
+             }
+         }
+-        else if (status == STATUS_CANCELLED)
++        else if (status == STATUS_CANCELLED || status == STATUS_SUCCESS)
+         {
+-            TRACE("Portal was cancelled, returning FALSE\n");
++            /* The chooser was shown and nothing usable came back; asking again
++             * with Wine's own dialog would be a second dialog for one request. */
++            TRACE("No file chosen from the portal (status 0x%08lx), returning FALSE\n", (long)status);
+         }
+         else
+         {
+diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
+index 7da40707f05d6e0d527d2f1a60d80b4fb817ec55..17423a6663c5e57ac676581c18c403f7fde22adc 100644
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -3253,7 +3253,16 @@ static UINT64 get_owner_x11_window( HWND hwnd )
+     return ret;
+ }
+ 
+-static HRESULT try_portal_itemdlg(FileDialogImpl *This, HWND hwndOwner)
++/* Whether a portal call failed before any chooser could be shown, so that
++ * Wine's own dialog may stand in for it. Once the portal has answered, the user
++ * has seen a chooser: a second dialog would ask again for what was already
++ * answered. */
++static BOOL portal_status_wants_fallback(NTSTATUS status)
++{
++    return status != STATUS_SUCCESS && status != STATUS_CANCELLED && status != STATUS_BUFFER_TOO_SMALL;
++}
++
++static HRESULT try_portal_itemdlg(FileDialogImpl *This, HWND hwndOwner, BOOL *fallback)
+ {
+     struct portal_open_file_params open_params = {0};
+     struct portal_save_file_params save_params = {0};
+@@ -3263,6 +3272,8 @@ static HRESULT try_portal_itemdlg(FileDialogImpl *This, HWND hwndOwner)
+     NTSTATUS status;
+     HRESULT hr = S_OK;
+ 
++    *fallback = FALSE;
++
+     if (This->dlg_type == ITEMDLG_TYPE_OPEN)
+     {
+         WCHAR **paths = NULL;
+@@ -3413,14 +3424,16 @@ static HRESULT try_portal_itemdlg(FileDialogImpl *This, HWND hwndOwner)
+                 }
+             }
+         }
+-        else if (status == STATUS_CANCELLED)
++        else if (!portal_status_wants_fallback(status))
+         {
+-            TRACE("User cancelled dialog\n");
+-            hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
++            TRACE("No file chosen, status %08lx\n", status);
++            hr = status == STATUS_BUFFER_TOO_SMALL ? HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)
++                                                   : HRESULT_FROM_WIN32(ERROR_CANCELLED);
+         }
+         else
+         {
+             TRACE("Portal failed with status %08lx\n", status);
++            *fallback = TRUE;
+             hr = E_FAIL;
+         }
+ 
+@@ -3606,14 +3619,16 @@ static HRESULT try_portal_itemdlg(FileDialogImpl *This, HWND hwndOwner)
+ 
+ 			return S_OK;
+ 		}
+-		else if (status == STATUS_CANCELLED)
++		else if (!portal_status_wants_fallback(status))
+ 		{
+-			TRACE("User cancelled dialog\n");
+-			hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
++			TRACE("No file chosen, status %08lx\n", status);
++			hr = status == STATUS_BUFFER_TOO_SMALL ? HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)
++			                                       : HRESULT_FROM_WIN32(ERROR_CANCELLED);
+ 		}
+ 		else
+ 		{
+ 			TRACE("Portal failed with status %08lx\n", status);
++			*fallback = TRUE;
+ 			hr = E_FAIL;
+ 		}
+ 	}
+@@ -3624,6 +3639,7 @@ static HRESULT try_portal_itemdlg(FileDialogImpl *This, HWND hwndOwner)
+ static HRESULT WINAPI IFileDialog2_fnShow(IFileDialog2 *iface, HWND hwndOwner)
+ {
+     FileDialogImpl *This = impl_from_IFileDialog2(iface);
++    BOOL fallback;
+     HRESULT hr;
+ 
+     TRACE("%p (%p)\n", iface, hwndOwner);
+@@ -3633,9 +3649,13 @@ static HRESULT WINAPI IFileDialog2_fnShow(IFileDialog2 *iface, HWND hwndOwner)
+     /* Try XDG portal if applicable */
+     if (should_use_portal_for_itemdlg(This))
+     {
+-        hr = try_portal_itemdlg(This, hwndOwner);
+-        TRACE("IFileDialog2_Show returning %08lx from portal\n", hr);
+-        if (hr != E_FAIL)  /* E_FAIL means portal not available, fall through */
++        hr = try_portal_itemdlg(This, hwndOwner, &fallback);
++        TRACE("IFileDialog2_Show returning %08lx from portal, fallback %d\n", hr, fallback);
++        /* Only a portal that could not show a chooser falls back to Wine's own
++         * dialog. An error from the application's own OnFileOk handler, or from
++         * turning the chosen path into a shell item, is the answer, not a reason
++         * to ask the user again. */
++        if (!fallback)
+             return hr;
+     }
+ 
+diff --git a/dlls/comdlg32/portal_dbus.c b/dlls/comdlg32/portal_dbus.c
+index c804d540aeb0c4253b5e79025c57fe80bf0e9f8b..7b30e094c749c1cfbeeb0b1b4825363f83fb8b68 100644
+--- a/dlls/comdlg32/portal_dbus.c
++++ b/dlls/comdlg32/portal_dbus.c
+@@ -116,7 +116,7 @@ struct portal_context
+     char *request_path;         /* Portal request object path */
+     BOOL filter_added;
+     BOOL response_received;
+-    UINT response_code;         /* 0=success, 1=cancelled, 2=error */
++    UINT response_code;         /* 0=success, 1=cancelled, 2=ended in some other way */
+     char **result_uris;         /* file:// URIs from portal */
+     UINT result_uri_count;
+ };
+@@ -846,8 +846,12 @@ static NTSTATUS portal_call_and_wait(struct portal_context *ctx,
+ 
+     TRACE("portal_call_and_wait: response_received=%d response_code=%u\n",
+           ctx->response_received, ctx->response_code);
+-	status = (ctx->response_code == 0) ? STATUS_SUCCESS :
+-             (ctx->response_code == 1) ? STATUS_CANCELLED : STATUS_INTERNAL_ERROR;
++    /* A Response means the chooser was shown and is gone again. Any code but 0
++     * is the user not choosing: 1 is a cancel, and 2 ("the interaction was
++     * ended in some other way") covers a chooser closed by other means, such as
++     * from its window frame. None of them may fall back to Wine's own dialog, or
++     * the user dismisses one dialog only to be handed a second. */
++    status = ctx->response_code ? STATUS_CANCELLED : STATUS_SUCCESS;
+     return status;
+ }
+ 
