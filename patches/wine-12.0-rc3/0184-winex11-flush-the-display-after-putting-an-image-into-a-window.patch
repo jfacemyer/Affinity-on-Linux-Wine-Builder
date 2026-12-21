@@ -1,0 +1,59 @@
+From 9a10320c66e7d75926864d42d3a47ebef41f0ae2 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:13:48 -0500
+Subject: [PATCH 184/184] winex11: Flush the display after putting an image into a
+ window.
+
+A window without a window surface is drawn on directly, through
+gdi_display, and nothing flushes that display after a PutImage. Releasing
+a cache DC flushes it (xrender frees its picture when the drawable is
+reset), but a window's own DC is not reset on release: its picture is
+freed, and the display flushed, only at the next GetDC. Until then, or
+until some thread processes X events, the image stays in Xlib's buffer.
+
+WPF windows rendered in software meet this. Their render thread blits each
+frame into the window's own DC and processes no X events. When such a
+window has lost its window surface to Direct3D swapchains created and
+released at startup, the last frame drawn, such as the final page of an
+installer, is shown only when the pointer next moves over the window.
+
+The device under a winex11 DC (xrender, or x11drv without it) draws only
+to a window, the root window or a GL pbuffer. Bitmaps, and windows with a
+window surface, are drawn by the DIB driver above it, so their drawing
+gains no flush.
+---
+ dlls/winex11.drv/bitblt.c  | 3 +++
+ dlls/winex11.drv/xrender.c | 3 +++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/dlls/winex11.drv/bitblt.c b/dlls/winex11.drv/bitblt.c
+index edc9017525940be6077870d15a80bbbc321b5f86..60c673ab5f4099168f8436ef1a75d8ca09428e8c 100644
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -1295,6 +1295,9 @@ DWORD X11DRV_PutImage( PHYSDEV dev, HRGN clip, BITMAPINFO *info,
+         if (restore_region) restore_clipping_region( physdev );
+         add_device_bounds( physdev, &dst->visrect );
+         image->data = NULL;
++        /* this device draws to a window or the screen, never a bitmap: show the
++         * image now, not when some thread next processes X events */
++        XFlush( gdi_display );
+     }
+ 
+     XDestroyImage( image );
+diff --git a/dlls/winex11.drv/xrender.c b/dlls/winex11.drv/xrender.c
+index 18d2dffb80f298088c9cfbb4b80e0591193c2d12..f2975c310779859e12afccdb6852e8043cdd997c 100644
+--- a/dlls/winex11.drv/xrender.c
++++ b/dlls/winex11.drv/xrender.c
+@@ -1855,6 +1855,9 @@ static DWORD xrenderdrv_PutImage( PHYSDEV dev, HRGN clip, BITMAPINFO *info,
+ 
+         pXRenderFreePicture( gdi_display, src_pict );
+         XFreePixmap( gdi_display, src_pixmap );
++        /* this device draws to a window or the screen, never a bitmap: show the
++         * image now, not when some thread next processes X events */
++        XFlush( gdi_display );
+     }
+     return ret;
+ 
+-- 
+2.56.1
+

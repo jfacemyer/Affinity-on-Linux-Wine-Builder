@@ -1,0 +1,465 @@
+From 838fbc4dd81b8bbd691f6f8352fa197ba94d625f Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:04:21 -0500
+Subject: [PATCH] d2d1: Stroke fixed and hairline strokes in device space.
+
+A fixed stroke divided its width by the world transform's m11, and a
+hairline was stroked like a normal stroke. Under a 90 degree rotation
+m11 is 0: the width became infinite and nothing was drawn. Under a
+non-uniform scale or a skew the stroke still widened with the
+transform, and a hairline of width 10 under a scale of 4 was 40 pixels
+wide instead of 1.
+
+Stroke both with the geometry already transformed by the world
+transform, and an identity world transform for the stroke: a fixed
+stroke keeps its width, and a hairline is one pixel wide. The brush
+still moves with the world transform, as for a normal stroke. This
+covers DrawGeometry, and so the shapes drawn through it, and DrawLine.
+---
+ dlls/d2d1/brush.c        |  17 +++--
+ dlls/d2d1/d2d1_private.h |   2 +-
+ dlls/d2d1/device.c       |  79 +++++++++++++------
+ dlls/d2d1/tests/d2d1.c   | 161 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 231 insertions(+), 28 deletions(-)
+
+diff --git a/dlls/d2d1/brush.c b/dlls/d2d1/brush.c
+index f0d08ba77e1bf6b70051145caec51d69c8791c69..c716a0e47ad74b0afc75e5b7781a4e3c25f69e63 100644
+--- a/dlls/d2d1/brush.c
++++ b/dlls/d2d1/brush.c
+@@ -1370,15 +1370,18 @@ static D3D11_TEXTURE_ADDRESS_MODE texture_address_mode_from_extend_mode(D2D1_EXT
+     }
+ }
+ 
++/* "world" is the world transform when the shaders' positions are already
++ * transformed by it, for a stroke that the world transform does not widen;
++ * the brush moves with the geometry all the same. NULL otherwise. */
+ BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_device_context *context,
+-        struct d2d_brush_cb *cb)
++        const D2D1_MATRIX_3X2_F *world, struct d2d_brush_cb *cb)
+ {
+     float theta, sin_theta, cos_theta;
+     float dpi_scale, d, s1, s2, t, u;
++    D2D_MATRIX_3X2_F b, brush_transform;
+     struct d2d_bitmap *bitmap;
+     D2D1_POINT_2F v_p, v_q;
+     D2D1_COLOR_F *colour;
+-    D2D_MATRIX_3X2_F b;
+ 
+     if (!brush)
+     {
+@@ -1386,6 +1389,10 @@ BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_device_context
+         return TRUE;
+     }
+ 
++    brush_transform = brush->transform;
++    if (world)
++        d2d_matrix_multiply(&brush_transform, world);
++
+     cb->type = brush->type;
+     cb->opacity = max(0.0f, min(brush->opacity, 1.0f));
+ 
+@@ -1402,7 +1409,7 @@ BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_device_context
+             return TRUE;
+ 
+         case D2D_BRUSH_TYPE_LINEAR:
+-            b = brush->transform;
++            b = brush_transform;
+             d2d_point_transform(&cb->u.linear.start, &b, brush->u.linear.start.x, brush->u.linear.start.y);
+             d2d_point_transform(&cb->u.linear.end, &b, brush->u.linear.end.x, brush->u.linear.end.y);
+             cb->u.linear.stop_count = brush->u.linear.gradient->stop_count;
+@@ -1410,7 +1417,7 @@ BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_device_context
+             return TRUE;
+ 
+         case D2D_BRUSH_TYPE_RADIAL:
+-            b = brush->transform;
++            b = brush_transform;
+             d2d_point_transform(&cb->u.radial.centre, &b, brush->u.radial.centre.x, brush->u.radial.centre.y);
+             b._31 = b._32 = 0.0f;
+             d2d_point_transform(&cb->u.radial.offset, &b, brush->u.radial.offset.x, brush->u.radial.offset.y);
+@@ -1486,7 +1493,7 @@ BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_device_context
+             /* Scale for bitmap size and dpi: the bitmap's x axis is its
+              * width, and its y axis its height, before the brush transform
+              * rotates or skews them. */
+-            b = brush->transform;
++            b = brush_transform;
+             dpi_scale = bitmap->pixel_size.width;
+             if (context->drawing_state.unitMode == D2D1_UNIT_MODE_DIPS)
+                 dpi_scale *= 96.0f / bitmap->dpi_x;
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 3cd3cf872f2cc9fa6876fbf6f5e31dfb7361551a..9706a7dafb56551298a3847cdb5fa4f33ca21ed9 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -438,7 +438,7 @@ HRESULT d2d_image_brush_create(ID2D1Factory *factory, ID2D1Image *image,
+ void d2d_brush_bind_resources(struct d2d_brush *brush, struct d2d_device_context *context,
+         unsigned int brush_idx);
+ BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_device_context *context,
+-        struct d2d_brush_cb *cb);
++        const D2D1_MATRIX_3X2_F *world, struct d2d_brush_cb *cb);
+ struct d2d_brush *unsafe_impl_from_ID2D1Brush(ID2D1Brush *iface);
+ 
+ struct d2d_stroke_style
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index d56ed0852317b68987dfdab23869e6a038fc5b7d..05bbca025531e6bb3ffca3e424d227d323d40ca1 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -1016,16 +1016,43 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_CreateMesh(ID2D1DeviceContex
+ 
+ static HRESULT d2d_device_context_update_vs_cb(struct d2d_device_context *context,
+         const D2D_MATRIX_3X2_F *geometry_transform, float stroke_width, float miter_limit, float turn_extension);
++static HRESULT d2d_device_context_set_vs_cb(struct d2d_device_context *context,
++        const D2D_MATRIX_3X2_F *geometry_transform, const D2D1_MATRIX_3X2_F *w, float stroke_width,
++        float miter_limit, float turn_extension);
+ static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *context,
+         struct d2d_brush *brush, struct d2d_brush *opacity_brush, BOOL outline, BOOL is_arc);
++static HRESULT d2d_device_context_set_ps_cb(struct d2d_device_context *context, struct d2d_brush *brush,
++        struct d2d_brush *opacity_brush, BOOL outline, BOOL is_arc, const D2D1_MATRIX_3X2_F *brush_world);
++
++/* The transforms a stroke is drawn with. The world transform widens a normal
++ * stroke with the geometry. A fixed stroke keeps its width, and a hairline
++ * is one pixel wide: both stroke the geometry as the world transform leaves
++ * it, with the brush moved by the world transform as before. */
++static void d2d_device_context_get_stroke_transforms(const struct d2d_device_context *context,
++        const struct d2d_stroke_style *stroke_style, D2D1_MATRIX_3X2_F *geometry_transform,
++        const D2D1_MATRIX_3X2_F **world, const D2D1_MATRIX_3X2_F **brush_world, float *stroke_width)
++{
++    *world = &context->drawing_state.transform;
++    *brush_world = NULL;
++
++    if (!stroke_style || stroke_style->desc.transformType == D2D1_STROKE_TRANSFORM_TYPE_NORMAL)
++        return;
++
++    d2d_matrix_multiply(geometry_transform, &context->drawing_state.transform);
++    *brush_world = &context->drawing_state.transform;
++    *world = &identity;
++    if (stroke_style->desc.transformType == D2D1_STROKE_TRANSFORM_TYPE_HAIRLINE)
++        *stroke_width = 96.0f / context->desc.dpiX;
++}
+ 
+ static void STDMETHODCALLTYPE d2d_device_context_DrawLine(ID2D1DeviceContext6 *iface,
+         D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *brush, float stroke_width, ID2D1StrokeStyle *stroke_style)
+ {
+-    static const D2D1_MATRIX_3X2_F identity = {{{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}}};
+     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
+     struct d2d_brush *brush_impl = unsafe_impl_from_ID2D1Brush(brush);
+     struct d2d_stroke_style *stroke_style_impl = unsafe_impl_from_ID2D1StrokeStyle(stroke_style);
++    const D2D1_MATRIX_3X2_F *world, *brush_world;
++    D2D1_MATRIX_3X2_F geometry_transform;
+     struct d2d_outline_vertex vertices[4];
+     struct d2d_face faces[2];
+     HRESULT hr;
+@@ -1051,25 +1078,23 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawLine(ID2D1DeviceContext6 *i
+     if (stroke_style)
+         FIXME("Ignoring stroke style %p.\n", stroke_style);
+ 
+-    if (stroke_style_impl)
+-    {
+-        if (stroke_style_impl->desc.transformType == D2D1_STROKE_TRANSFORM_TYPE_FIXED)
+-            stroke_width /= context->drawing_state.transform.m11;
+-    }
++    geometry_transform = identity;
++    d2d_device_context_get_stroke_transforms(context, stroke_style_impl, &geometry_transform,
++            &world, &brush_world, &stroke_width);
+ 
+     /* Draw the line's outline directly. Building a path geometry for it allocated
+      * a figure, its vertex and segment arrays and the outline for every line;
+      * Affinity draws its ruler ticks this way, tens of thousands a second. */
+     d2d_line_outline(vertices, faces, &p0, &p1);
+ 
+-    if (FAILED(hr = d2d_device_context_update_vs_cb(context, &identity, stroke_width,
++    if (FAILED(hr = d2d_device_context_set_vs_cb(context, &geometry_transform, world, stroke_width,
+             D2D_DEFAULT_MITER_LIMIT, 0.0f)))
+     {
+         WARN("Failed to update vs constant buffer, hr %#lx.\n", hr);
+         return;
+     }
+ 
+-    if (FAILED(hr = d2d_device_context_update_ps_cb(context, brush_impl, NULL, TRUE, FALSE)))
++    if (FAILED(hr = d2d_device_context_set_ps_cb(context, brush_impl, NULL, TRUE, FALSE, brush_world)))
+     {
+         WARN("Failed to update ps constant buffer, hr %#lx.\n", hr);
+         return;
+@@ -1308,8 +1333,8 @@ static void d2d_device_context_flush_vs_cb(struct d2d_device_context *context)
+     ID3D11DeviceContext_Release(d3d_context);
+ }
+ 
+-static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *context,
+-        struct d2d_brush *brush, struct d2d_brush *opacity_brush, BOOL outline, BOOL is_arc)
++static HRESULT d2d_device_context_set_ps_cb(struct d2d_device_context *context, struct d2d_brush *brush,
++        struct d2d_brush *opacity_brush, BOOL outline, BOOL is_arc, const D2D1_MATRIX_3X2_F *brush_world)
+ {
+     const unsigned int vs_size = (sizeof(struct d2d_vs_cb) + 255) & ~255u;
+     ID3D11DeviceContext *d3d_context;
+@@ -1322,9 +1347,9 @@ static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *contex
+     memset(&new_data, 0, sizeof(new_data));
+     new_data.outline = outline;
+     new_data.is_arc = is_arc;
+-    if (!d2d_brush_fill_cb(brush, context, &new_data.colour_brush))
++    if (!d2d_brush_fill_cb(brush, context, brush_world, &new_data.colour_brush))
+         WARN("Failed to initialize colour brush buffer.\n");
+-    if (!d2d_brush_fill_cb(opacity_brush, context, &new_data.opacity_brush))
++    if (!d2d_brush_fill_cb(opacity_brush, context, brush_world, &new_data.opacity_brush))
+         WARN("Failed to initialize opacity brush buffer.\n");
+ 
+     /* Consecutive primitives often have the same constants: about half of
+@@ -1370,6 +1395,12 @@ static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *contex
+     return hr;
+ }
+ 
++static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *context,
++        struct d2d_brush *brush, struct d2d_brush *opacity_brush, BOOL outline, BOOL is_arc)
++{
++    return d2d_device_context_set_ps_cb(context, brush, opacity_brush, outline, is_arc, NULL);
++}
++
+ static HRESULT d2d_device_context_set_vs_cb(struct d2d_device_context *context,
+         const D2D_MATRIX_3X2_F *geometry_transform, const D2D1_MATRIX_3X2_F *w, float stroke_width,
+         float miter_limit, float turn_extension)
+@@ -1496,20 +1527,21 @@ static BOOL d2d_device_context_draw_shared_outline(struct d2d_device_context *re
+ }
+ 
+ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_target,
+-        const struct d2d_geometry *geometry, struct d2d_brush *brush, float stroke_width,
+-        float miter_limit, float turn_extension)
++        const struct d2d_geometry *geometry, const D2D1_MATRIX_3X2_F *geometry_transform,
++        const D2D1_MATRIX_3X2_F *world, const D2D1_MATRIX_3X2_F *brush_world, struct d2d_brush *brush,
++        float stroke_width, float miter_limit, float turn_extension)
+ {
+     const struct d2d_geometry *outline = d2d_geometry_get_outline(geometry);
+     HRESULT hr;
+ 
+-    if (FAILED(hr = d2d_device_context_update_vs_cb(render_target, &geometry->transform, stroke_width,
++    if (FAILED(hr = d2d_device_context_set_vs_cb(render_target, geometry_transform, world, stroke_width,
+             miter_limit, turn_extension)))
+     {
+         WARN("Failed to update vs constant buffer, hr %#lx.\n", hr);
+         return;
+     }
+ 
+-    if (FAILED(hr = d2d_device_context_update_ps_cb(render_target, brush, NULL, TRUE, FALSE)))
++    if (FAILED(hr = d2d_device_context_set_ps_cb(render_target, brush, NULL, TRUE, FALSE, brush_world)))
+     {
+         WARN("Failed to update ps constant buffer, hr %#lx.\n", hr);
+         return;
+@@ -1532,7 +1564,7 @@ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_t
+                 sizeof(*outline->outline.beziers), brush, NULL);
+ 
+     if (outline->outline.arc_face_count
+-            && SUCCEEDED(d2d_device_context_update_ps_cb(render_target, brush, NULL, TRUE, TRUE))
++            && SUCCEEDED(d2d_device_context_set_ps_cb(render_target, brush, NULL, TRUE, TRUE, brush_world))
+             && !d2d_device_context_draw_shared_outline(render_target, outline, 2,
+             D2D_SHAPE_TYPE_ARC_OUTLINE, 3 * outline->outline.arc_face_count, sizeof(*outline->outline.arcs), brush))
+         d2d_device_context_draw_data(render_target, D2D_SHAPE_TYPE_ARC_OUTLINE,
+@@ -1542,23 +1574,26 @@ static void d2d_device_context_draw_geometry(struct d2d_device_context *render_t
+                 sizeof(*outline->outline.arcs), brush, NULL);
+ }
+ 
+-/* Stroke a geometry as its stroke style asks: a fixed-transform width, and
+- * the miter limit. A miter join carries the stroke on past a 180 degree turn,
++/* Stroke a geometry as its stroke style asks: its transform type, and the
++ * miter limit. A miter join carries the stroke on past a 180 degree turn,
+  * clipped at the miter limit; a bevel or round one does not. */
+ static void d2d_device_context_draw_geometry_styled(struct d2d_device_context *context,
+         const struct d2d_geometry *geometry, struct d2d_brush *brush, float stroke_width,
+         const struct d2d_stroke_style *stroke_style)
+ {
+     float miter_limit = D2D_DEFAULT_MITER_LIMIT, turn_extension = D2D_DEFAULT_MITER_LIMIT;
++    D2D1_MATRIX_3X2_F geometry_transform = geometry->transform;
++    const D2D1_MATRIX_3X2_F *world, *brush_world;
+ 
++    d2d_device_context_get_stroke_transforms(context, stroke_style, &geometry_transform,
++            &world, &brush_world, &stroke_width);
+     if (stroke_style)
+     {
+-        if (stroke_style->desc.transformType == D2D1_STROKE_TRANSFORM_TYPE_FIXED)
+-            stroke_width /= context->drawing_state.transform.m11;
+         miter_limit = max(stroke_style->desc.miterLimit, 1.0f);
+         turn_extension = stroke_style->desc.lineJoin == D2D1_LINE_JOIN_MITER ? miter_limit : 0.0f;
+     }
+-    d2d_device_context_draw_geometry(context, geometry, brush, stroke_width, miter_limit, turn_extension);
++    d2d_device_context_draw_geometry(context, geometry, &geometry_transform, world, brush_world,
++            brush, stroke_width, miter_limit, turn_extension);
+ }
+ 
+ static void STDMETHODCALLTYPE d2d_device_context_DrawGeometry(ID2D1DeviceContext6 *iface,
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index b90df51900a81d4891b180bbd22015dc93511cba..eb169696cd15f45bdf03a034e6946913f3509475 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -8007,6 +8007,166 @@ static void test_gradient(BOOL d3d11)
+     release_test_context(&ctx);
+ }
+ 
++static unsigned int count_row_pixels(struct resource_readback *rb, unsigned int y, DWORD background,
++        unsigned int *first)
++{
++    unsigned int x, count = 0;
++
++    *first = ~0u;
++    for (x = 0; x < 640; ++x)
++    {
++        if (get_readback_colour(rb, x, y) == background)
++            continue;
++        if (!count++)
++            *first = x;
++    }
++    return count;
++}
++
++static void test_stroke_transform_type(BOOL d3d11)
++{
++    D2D1_STROKE_STYLE_PROPERTIES1 stroke_desc;
++    D2D1_GRADIENT_STOP gradient_stops[2];
++    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES gradient_desc;
++    ID2D1GradientStopCollection *gradient;
++    ID2D1LinearGradientBrush *gradient_brush;
++    unsigned int count, first, type;
++    ID2D1SolidColorBrush *brush;
++    struct d2d1_test_context ctx;
++    struct resource_readback rb;
++    ID2D1StrokeStyle1 *stroke_style;
++    ID2D1PathGeometry *geometry;
++    D2D1_MATRIX_3X2_F matrix;
++    ID2D1GeometrySink *sink;
++    D2D1_POINT_2F p0, p1;
++    D2D1_COLOR_F color;
++    DWORD top, bottom;
++    HRESULT hr;
++
++    if (!init_test_context(&ctx, d3d11))
++        return;
++
++    if (!ctx.factory1)
++    {
++        win_skip("ID2D1Factory1 is not supported.\n");
++        release_test_context(&ctx);
++        return;
++    }
++
++    hr = ID2D1Factory_CreatePathGeometry(ctx.factory, &geometry);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    hr = ID2D1PathGeometry_Open(geometry, &sink);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    set_point(&p0, 0.0f, 0.0f);
++    ID2D1GeometrySink_BeginFigure(sink, p0, D2D1_FIGURE_BEGIN_HOLLOW);
++    set_point(&p1, 10.0f, 0.0f);
++    ID2D1GeometrySink_AddLine(sink, p1);
++    ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_OPEN);
++    hr = ID2D1GeometrySink_Close(sink);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    ID2D1GeometrySink_Release(sink);
++
++    set_color(&color, 1.0f, 0.0f, 0.0f, 1.0f);
++    hr = ID2D1RenderTarget_CreateSolidColorBrush(ctx.rt, &color, NULL, &brush);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    /* A gradient along the line, red at its start and blue at its end. */
++    gradient_stops[0].position = 0.0f;
++    set_color(&gradient_stops[0].color, 1.0f, 0.0f, 0.0f, 1.0f);
++    gradient_stops[1].position = 1.0f;
++    set_color(&gradient_stops[1].color, 0.0f, 0.0f, 1.0f, 1.0f);
++    hr = ID2D1RenderTarget_CreateGradientStopCollection(ctx.rt, gradient_stops, ARRAY_SIZE(gradient_stops),
++            D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gradient);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    set_point(&gradient_desc.startPoint, 0.0f, 0.0f);
++    set_point(&gradient_desc.endPoint, 10.0f, 0.0f);
++    hr = ID2D1RenderTarget_CreateLinearGradientBrush(ctx.rt, &gradient_desc, NULL, gradient, &gradient_brush);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    stroke_desc.startCap = D2D1_CAP_STYLE_FLAT;
++    stroke_desc.endCap = D2D1_CAP_STYLE_FLAT;
++    stroke_desc.dashCap = D2D1_CAP_STYLE_FLAT;
++    stroke_desc.lineJoin = D2D1_LINE_JOIN_MITER;
++    stroke_desc.miterLimit = 10.0f;
++    stroke_desc.dashStyle = D2D1_DASH_STYLE_SOLID;
++    stroke_desc.dashOffset = 0.0f;
++
++    /* Rotated by 90 degrees and scaled by 4, the line runs down from (100, 20)
++     * to (100, 60). */
++    matrix._11 = 0.0f;
++    matrix._12 = 4.0f;
++    matrix._21 = -4.0f;
++    matrix._22 = 0.0f;
++    matrix._31 = 100.0f;
++    matrix._32 = 20.0f;
++
++    for (type = D2D1_STROKE_TRANSFORM_TYPE_NORMAL; type <= D2D1_STROKE_TRANSFORM_TYPE_HAIRLINE; ++type)
++    {
++        stroke_desc.transformType = type;
++        hr = ID2D1Factory1_CreateStrokeStyle(ctx.factory1, &stroke_desc, NULL, 0, &stroke_style);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++        /* A normal stroke of width 1 is widened to 4 pixels, a fixed one of
++         * width 4 stays 4 pixels wide, and a hairline is 1 pixel wide
++         * whatever its width. */
++        ID2D1RenderTarget_BeginDraw(ctx.rt);
++        set_color(&color, 1.0f, 1.0f, 1.0f, 1.0f);
++        ID2D1RenderTarget_Clear(ctx.rt, &color);
++        if (type == D2D1_STROKE_TRANSFORM_TYPE_HAIRLINE)
++            matrix._31 = 100.5f;
++        else
++            matrix._31 = 100.0f;
++        ID2D1RenderTarget_SetTransform(ctx.rt, &matrix);
++        ID2D1RenderTarget_DrawGeometry(ctx.rt, (ID2D1Geometry *)geometry, (ID2D1Brush *)gradient_brush,
++                type == D2D1_STROKE_TRANSFORM_TYPE_NORMAL ? 1.0f : type == D2D1_STROKE_TRANSFORM_TYPE_FIXED ? 4.0f : 10.0f,
++                (ID2D1StrokeStyle *)stroke_style);
++        hr = ID2D1RenderTarget_EndDraw(ctx.rt, NULL, NULL);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++        get_surface_readback(&ctx, &rb);
++        count = count_row_pixels(&rb, 40, 0xffffffff, &first);
++        if (type == D2D1_STROKE_TRANSFORM_TYPE_HAIRLINE)
++            ok(count == 1 && first == 100, "Type %u: got %u pixels from %u.\n", type, count, first);
++        else
++            ok(count == 4 && first == 98, "Type %u: got %u pixels from %u.\n", type, count, first);
++        count = count_row_pixels(&rb, 10, 0xffffffff, &first);
++        ok(!count, "Type %u: got %u pixels from %u above the line.\n", type, count, first);
++        /* The brush is transformed with the geometry. */
++        top = get_readback_colour(&rb, 100, 22);
++        bottom = get_readback_colour(&rb, 100, 58);
++        ok((top & 0xff0000) > (top & 0xff) << 16 && (bottom & 0xff) << 16 > (bottom & 0xff0000),
++                "Type %u: got unexpected colours 0x%08lx and 0x%08lx.\n", type, top, bottom);
++        release_resource_readback(&rb);
++
++        /* DrawLine strokes the same line. */
++        ID2D1RenderTarget_BeginDraw(ctx.rt);
++        set_color(&color, 1.0f, 1.0f, 1.0f, 1.0f);
++        ID2D1RenderTarget_Clear(ctx.rt, &color);
++        ID2D1RenderTarget_DrawLine(ctx.rt, p0, p1, (ID2D1Brush *)brush,
++                type == D2D1_STROKE_TRANSFORM_TYPE_NORMAL ? 1.0f : type == D2D1_STROKE_TRANSFORM_TYPE_FIXED ? 4.0f : 10.0f,
++                (ID2D1StrokeStyle *)stroke_style);
++        hr = ID2D1RenderTarget_EndDraw(ctx.rt, NULL, NULL);
++        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++        get_surface_readback(&ctx, &rb);
++        count = count_row_pixels(&rb, 40, 0xffffffff, &first);
++        if (type == D2D1_STROKE_TRANSFORM_TYPE_HAIRLINE)
++            ok(count == 1 && first == 100, "Type %u: got %u pixels from %u.\n", type, count, first);
++        else
++            ok(count == 4 && first == 98, "Type %u: got %u pixels from %u.\n", type, count, first);
++        release_resource_readback(&rb);
++
++        ID2D1StrokeStyle1_Release(stroke_style);
++    }
++
++    ID2D1RenderTarget_SetTransform(ctx.rt, &identity);
++    ID2D1LinearGradientBrush_Release(gradient_brush);
++    ID2D1GradientStopCollection_Release(gradient);
++    ID2D1SolidColorBrush_Release(brush);
++    ID2D1PathGeometry_Release(geometry);
++    release_test_context(&ctx);
++}
++
+ static void test_draw_geometry(BOOL d3d11)
+ {
+     ID2D1TransformedGeometry *transformed_geometry[4];
+@@ -19346,6 +19506,7 @@ START_TEST(d2d1)
+     queue_d3d10_test(test_stroke_style);
+     queue_test(test_gradient);
+     queue_test(test_draw_geometry);
++    queue_test(test_stroke_transform_type);
+     queue_test(test_fill_geometry);
+     queue_test(test_wic_gdi_interop);
+     queue_test(test_layer);
+-- 
+2.56.1
+

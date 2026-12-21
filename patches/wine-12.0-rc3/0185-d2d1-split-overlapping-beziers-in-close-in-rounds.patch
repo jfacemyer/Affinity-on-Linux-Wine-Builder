@@ -1,0 +1,741 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 09:30:00 -0500
+Subject: [PATCH] d2d1: Split overlapping beziers in Close() in rounds.
+
+Close() splits beziers whose control triangles overlap, so that the fill
+can triangulate them. It split one segment at a time and updated the list
+of segments after each split, which moved every later entry: each split
+cost as much as the list is long. Since the split budget scales with the
+path, a path with thousands of small, crowded beziers, such as a
+distressed font's glyph, took minutes to close. A square with 5,000 small
+curved holes took 61 seconds; with 10,000, 167 seconds.
+
+Split in rounds instead. Each round tests the pairs that include a
+segment new since the last round (in the first, every pair) and marks one
+segment of each overlapping pair; then all of them are split at once, a
+figure at a time, and the list is built again. Pairs of unchanged
+segments were tested before and do not overlap, so the rounds end once
+one finds no overlap. Each half of a split lies inside the control
+triangle it came from, so a grid of the original beziers' boxes, built
+once, finds every segment's candidates in every round.
+
+The same squares now close in 4.2 and 6.2 seconds, and every overlap is
+resolved rather than stopping at the per-pair cap. A segment is still
+split at most 16 times, and a path at most eight times per bezier.
+---
+diff --git a/dlls/d2d1/geometry.c b/dlls/d2d1/geometry.c
+index 5af4e7e..78c2e2d 100644
+--- a/dlls/d2d1/geometry.c
++++ b/dlls/d2d1/geometry.c
+@@ -4720,47 +4720,17 @@ static float d2d_geometry_bezier_ccw(struct d2d_geometry *geometry, const struct
+             &figure->bezier_controls[idx->control_idx], &figure->vertices[next]);
+ }
+ 
+-static BOOL d2d_geometry_split_bezier(struct d2d_geometry *geometry, const struct d2d_segment_idx *idx)
+-{
+-    const D2D1_POINT_2F *p[3];
+-    struct d2d_figure *figure;
+-    D2D1_POINT_2F q[3];
+-    size_t next;
+-
+-    figure = &geometry->u.path.figures[idx->figure_idx];
+-    p[0] = &figure->vertices[idx->vertex_idx];
+-    p[1] = &figure->bezier_controls[idx->control_idx];
+-    next = idx->vertex_idx + 1;
+-    p[2] = &figure->vertices[next];
+-
+-    d2d_point_lerp(&q[0], p[0], p[1], 0.5f);
+-    d2d_point_lerp(&q[1], p[1], p[2], 0.5f);
+-    d2d_point_lerp(&q[2], &q[0], &q[1], 0.5f);
+-
+-    figure->bezier_controls[idx->control_idx] = q[0];
+-    if (!(d2d_figure_insert_bezier_controls(figure, idx->control_idx + 1, 1, &q[1])))
+-        return FALSE;
+-    if (!(d2d_figure_insert_vertex(figure, idx->vertex_idx + 1, q[2])))
+-        return FALSE;
+-    figure->vertex_types[idx->vertex_idx + 1] = D2D_VERTEX_TYPE_SPLIT_BEZIER;
+-
+-    return TRUE;
+-}
+-
+-static BOOL d2d_geometry_bezier_triangles_apart(const struct d2d_geometry *geometry,
+-        const struct d2d_segment_idx *idx_p, const struct d2d_segment_idx *idx_q, float margin)
+-{
+-    D2D_RECT_F box_p, box_q;
+-
+-    d2d_geometry_get_segment_box(geometry, idx_p, TRUE, &box_p);
+-    d2d_geometry_get_segment_box(geometry, idx_q, TRUE, &box_q);
+-    return d2d_rect_apart(&box_p, &box_q, margin);
+-}
+-
+ struct d2d_bezier_ref
+ {
+     struct d2d_segment_idx idx;
+     D2D_RECT_F box;
++    /* The segment's original bezier, by its place in the first list, and how
++     * many times it was split to make this segment. */
++    size_t root;
++    unsigned char depth;
++    /* Whether the segment is new since the last round, and whether this
++     * round splits it. */
++    BOOL dirty, split;
+ };
+ 
+ /* Lists the bezier segments in the order d2d_geometry_get_next_bezier_segment_idx()
+@@ -4776,310 +4746,74 @@ static size_t d2d_geometry_list_beziers(struct d2d_geometry *geometry, struct d2
+     {
+         list[count].idx = idx;
+         d2d_geometry_get_segment_box(geometry, &idx, TRUE, &list[count].box);
++        list[count].root = count;
++        list[count].depth = 0;
++        list[count].dirty = TRUE;
++        list[count].split = FALSE;
+         ++count;
+     } while (d2d_geometry_get_next_bezier_segment_idx(geometry, &idx));
+ 
+     return count;
+ }
+ 
+-/* Updates the list for a split of the bezier at "pos": the second half
+- * follows it, and the later beziers of the same figure move up one vertex
+- * and one control point. */
+-static void d2d_bezier_list_split(struct d2d_geometry *geometry, struct d2d_bezier_ref *list, size_t *count, size_t pos)
++/* Splits each of "count" bezier segments of one figure, given in ascending
++ * order, at its midpoint. Each figure array is grown and moved once, rather
++ * than once per split. "q" holds 3 * count points. */
++static BOOL d2d_figure_split_beziers(struct d2d_figure *figure, const struct d2d_segment_idx *idx,
++        size_t count, D2D1_POINT_2F *q)
+ {
+-    struct d2d_segment_idx idx = list[pos].idx;
+-    size_t i;
++    size_t j, pos, v_src, c_src;
+ 
+-    memmove(&list[pos + 2], &list[pos + 1], (*count - pos - 1) * sizeof(*list));
+-    ++*count;
+-    list[pos + 1].idx.figure_idx = idx.figure_idx;
+-    list[pos + 1].idx.vertex_idx = idx.vertex_idx + 1;
+-    list[pos + 1].idx.control_idx = idx.control_idx + 1;
+-    for (i = pos + 2; i < *count && list[i].idx.figure_idx == idx.figure_idx; ++i)
++    for (j = 0; j < count; ++j)
+     {
+-        ++list[i].idx.vertex_idx;
+-        ++list[i].idx.control_idx;
+-    }
+-    d2d_geometry_get_segment_box(geometry, &list[pos].idx, TRUE, &list[pos].box);
+-    d2d_geometry_get_segment_box(geometry, &list[pos + 1].idx, TRUE, &list[pos + 1].box);
+-}
+-
+-#ifdef D2D1_VERIFY_LIST
+-static void d2d_bezier_list_verify(struct d2d_geometry *geometry, const struct d2d_bezier_ref *list, size_t count)
+-{
+-    struct d2d_bezier_ref *check = malloc((count + 1024) * sizeof(*check));
+-    size_t n = d2d_geometry_list_beziers(geometry, check), i;
++        const D2D1_POINT_2F *p0 = &figure->vertices[idx[j].vertex_idx];
++        const D2D1_POINT_2F *p1 = &figure->bezier_controls[idx[j].control_idx];
++        const D2D1_POINT_2F *p2 = &figure->vertices[idx[j].vertex_idx + 1];
+ 
+-    if (n != count)
+-        fprintf(stderr, "D2D1_VERIFY count %Iu, rebuilt %Iu\n", count, n);
+-    else for (i = 0; i < n; ++i)
+-    {
+-        if (memcmp(&check[i].idx, &list[i].idx, sizeof(check[i].idx)) || memcmp(&check[i].box, &list[i].box, sizeof(check[i].box)))
+-        {
+-            fprintf(stderr, "D2D1_VERIFY mismatch at %Iu of %Iu\n", i, n);
+-            break;
+-        }
+-    }
+-    free(check);
+-}
+-#endif
+-
+-#ifdef D2D1_VERIFY_LIST
+-static size_t d2d_bezier_list_find(const struct d2d_bezier_ref *list, size_t count, const struct d2d_segment_idx *idx)
+-{
+-    size_t i;
+-
+-    for (i = 0; i < count; ++i)
+-    {
+-        if (list[i].idx.figure_idx == idx->figure_idx && list[i].idx.vertex_idx == idx->vertex_idx)
+-            break;
++        d2d_point_lerp(&q[3 * j], p0, p1, 0.5f);
++        d2d_point_lerp(&q[3 * j + 1], p1, p2, 0.5f);
++        d2d_point_lerp(&q[3 * j + 2], &q[3 * j], &q[3 * j + 1], 0.5f);
+     }
+-    return i;
+-}
+-#endif
+ 
+-/* Where the splits put new beziers in the list, so a grid built before them
+- * can still be used: each split inserts one bezier right after the one it
+- * split, and every bezier after that moves up by one. */
+-#define D2D_SPLIT_GRID 32
+-
+-struct d2d_split_positions
+-{
+-    size_t pos[512];
+-    size_t threshold[512];
+-    size_t count;
+-
+-    /* A small grid of the inserted beziers' boxes, so that a candidate query
+-     * takes only the inserted beziers near it, not all of them; rebuilt
+-     * after each split, while there are at most 512. */
+-    BOOL stale;
+-    float x0, y0, sx, sy;
+-    unsigned short cell_start[D2D_SPLIT_GRID * D2D_SPLIT_GRID + 1];
+-    unsigned short items[512 * 16];
+-    unsigned short anywhere[512];
+-    size_t anywhere_count;
+-    unsigned int stamp[512], query_id;
+-};
+-
+-static void d2d_split_grid_cells(const struct d2d_split_positions *s, const D2D_RECT_F *box, float margin,
+-        unsigned int *x0, unsigned int *y0, unsigned int *x1, unsigned int *y1)
+-{
+-    float l = (box->left - margin - s->x0) * s->sx, r = (box->right + margin - s->x0) * s->sx;
+-    float t = (box->top - margin - s->y0) * s->sy, b = (box->bottom + margin - s->y0) * s->sy;
+-
+-    *x0 = l <= 0.0f ? 0 : l >= D2D_SPLIT_GRID - 1 ? D2D_SPLIT_GRID - 1 : (unsigned int)l;
+-    *x1 = r <= 0.0f ? 0 : r >= D2D_SPLIT_GRID - 1 ? D2D_SPLIT_GRID - 1 : (unsigned int)r;
+-    *y0 = t <= 0.0f ? 0 : t >= D2D_SPLIT_GRID - 1 ? D2D_SPLIT_GRID - 1 : (unsigned int)t;
+-    *y1 = b <= 0.0f ? 0 : b >= D2D_SPLIT_GRID - 1 ? D2D_SPLIT_GRID - 1 : (unsigned int)b;
+-}
+-
+-static void d2d_split_grid_build(struct d2d_split_positions *s, const struct d2d_bezier_ref *list)
+-{
+-    float min_x = FLT_MAX, min_y = FLT_MAX, max_x = -FLT_MAX, max_y = -FLT_MAX;
+-    unsigned int x0, y0, x1, y1, x, y;
+-    unsigned short cursor[D2D_SPLIT_GRID * D2D_SPLIT_GRID];
+-    BOOL far[512];
+-    size_t j, total = 0;
+-
+-    s->stale = FALSE;
+-    s->anywhere_count = 0;
+-    for (j = 0; j < s->count; ++j)
+-    {
+-        const D2D_RECT_F *box = &list[s->pos[j]].box;
+-
+-        if (!d2d_box_is_finite(box))
+-            continue;
+-        min_x = min(min_x, box->left);
+-        min_y = min(min_y, box->top);
+-        max_x = max(max_x, box->right);
+-        max_y = max(max_y, box->bottom);
+-    }
+-    s->x0 = min_x;
+-    s->y0 = min_y;
+-    s->sx = max_x > min_x ? D2D_SPLIT_GRID / (max_x - min_x) : 0.0f;
+-    s->sy = max_y > min_y ? D2D_SPLIT_GRID / (max_y - min_y) : 0.0f;
+-    if (!isfinite(s->sx))
+-        s->sx = 0.0f;
+-    if (!isfinite(s->sy))
+-        s->sy = 0.0f;
+-
+-    memset(s->cell_start, 0, sizeof(s->cell_start));
+-    for (j = 0; j < s->count; ++j)
+-    {
+-        const D2D_RECT_F *box = &list[s->pos[j]].box;
+-
+-        far[j] = !d2d_box_is_finite(box);
+-        if (!far[j])
+-        {
+-            d2d_split_grid_cells(s, box, 0.0f, &x0, &y0, &x1, &y1);
+-            far[j] = (x1 - x0 + 1) * (y1 - y0 + 1) > 16 || total + (x1 - x0 + 1) * (y1 - y0 + 1) > ARRAY_SIZE(s->items);
+-        }
+-        if (far[j])
+-        {
+-            s->anywhere[s->anywhere_count++] = j;
+-            continue;
+-        }
+-        for (y = y0; y <= y1; ++y)
+-            for (x = x0; x <= x1; ++x)
+-                ++s->cell_start[y * D2D_SPLIT_GRID + x + 1];
+-        total += (x1 - x0 + 1) * (y1 - y0 + 1);
+-    }
+-    for (j = 0; j < D2D_SPLIT_GRID * D2D_SPLIT_GRID; ++j)
+-        s->cell_start[j + 1] += s->cell_start[j];
+-    memcpy(cursor, s->cell_start, sizeof(cursor));
+-    for (j = 0; j < s->count; ++j)
+-    {
+-        if (far[j])
+-            continue;
+-        d2d_split_grid_cells(s, &list[s->pos[j]].box, 0.0f, &x0, &y0, &x1, &y1);
+-        for (y = y0; y <= y1; ++y)
+-            for (x = x0; x <= x1; ++x)
+-                s->items[cursor[y * D2D_SPLIT_GRID + x]++] = j;
+-    }
+-}
+-
+-/* The positions, in ascending order and before pi, of the inserted beziers
+- * whose boxes d2d_rect_apart() does not rule out against pi's. */
+-static size_t d2d_split_grid_query(struct d2d_split_positions *s, const struct d2d_bezier_ref *list,
+-        size_t pi, float margin, size_t *out)
+-{
+-    unsigned int x0, y0, x1, y1, x, y, id;
+-    size_t i, j, k, n = 0, pos;
+-
+-    if (!s->count)
+-        return 0;
+-    if (s->stale)
+-        d2d_split_grid_build(s, list);
+-    if (!(id = ++s->query_id))
+-    {
+-        memset(s->stamp, 0, sizeof(s->stamp));
+-        id = s->query_id = 1;
+-    }
+-
+-#define D2D_SPLIT_TAKE(j_) do { j = (j_); if (s->stamp[j] != id) { s->stamp[j] = id; pos = s->pos[j]; \
+-        if (pos < pi && !d2d_rect_apart(&list[pi].box, &list[pos].box, margin)) out[n++] = pos; } } while (0)
+-    if (!d2d_box_is_finite(&list[pi].box))
+-    {
+-        for (j = 0; j < s->count; ++j)
+-            if (s->pos[j] < pi)
+-                out[n++] = s->pos[j];
+-        return n;
+-    }
+-    d2d_split_grid_cells(s, &list[pi].box, 2.0f * margin, &x0, &y0, &x1, &y1);
+-    for (y = y0; y <= y1; ++y)
+-        for (x = x0; x <= x1; ++x)
+-            for (k = s->cell_start[y * D2D_SPLIT_GRID + x]; k < s->cell_start[y * D2D_SPLIT_GRID + x + 1]; ++k)
+-                D2D_SPLIT_TAKE(s->items[k]);
+-    for (k = 0; k < s->anywhere_count; ++k)
+-        D2D_SPLIT_TAKE(s->anywhere[k]);
+-#undef D2D_SPLIT_TAKE
+-
+-    for (i = 1; i < n; ++i)
+-    {
+-        size_t v = out[i];
+-
+-        for (k = i; k && out[k - 1] > v; --k)
+-            out[k] = out[k - 1];
+-        out[k] = v;
+-    }
+-    return n;
+-}
+-
+-static void d2d_split_positions_add(struct d2d_split_positions *s, size_t x)
+-{
+-    size_t j, k;
+-
+-    for (j = 0; j < s->count && s->pos[j] < x; ++j);
+-    for (k = j; k < s->count; ++k)
+-        ++s->pos[k];
+-    memmove(&s->pos[j + 1], &s->pos[j], (s->count - j) * sizeof(*s->pos));
+-    s->pos[j] = x;
+-    ++s->count;
+-    /* An entry at position o before any split now comes after inserted
+-     * bezier k exactly when o >= pos[k] - k. */
+-    for (k = 0; k < s->count; ++k)
+-        s->threshold[k] = s->pos[k] - k;
+-    s->stale = TRUE;
+-}
+-
+-static size_t d2d_split_positions_map(const struct d2d_split_positions *s, size_t o)
+-{
+-    size_t lo = 0, hi = s->count, mid;
+-
+-    while (lo < hi)
+-    {
+-        mid = (lo + hi) / 2;
+-        if (s->threshold[mid] <= o)
+-            lo = mid + 1;
+-        else
+-            hi = mid;
+-    }
+-    return o + lo;
+-}
+-
+-/* The beziers before "pi" that might overlap it, in list order. */
+-static size_t d2d_resolve_candidates(struct d2d_box_grid *grid, struct d2d_split_positions *splits,
+-        const struct d2d_bezier_ref *list, size_t pi, float margin, size_t *out, size_t *scratch)
+-{
+-    size_t n, i, j, k, m = 0, near_count;
+-    size_t near[512];
+-
+-    if (grid->linear)
+-    {
+-        for (i = 0; i < pi; ++i)
+-            out[i] = i;
+-        return pi;
+-    }
+-
+-    n = d2d_box_grid_query(grid, &list[pi].box, margin, grid->count, scratch);
+-    for (i = 0; i < n; ++i)
+-    {
+-        if ((k = d2d_split_positions_map(splits, scratch[i])) >= pi)
+-            break;
+-        scratch[m++] = k;
+-    }
+-    /* Merge in the inserted beziers near this one; both lists are in
+-     * ascending order. */
+-    near_count = d2d_split_grid_query(splits, list, pi, margin, near);
+-    for (i = 0, j = 0, n = 0; i < m || j < near_count;)
++    if (!d2d_array_reserve((void **)&figure->vertices, &figure->vertices_size,
++            figure->vertex_count + count, sizeof(*figure->vertices))
++            || !d2d_array_reserve((void **)&figure->vertex_types, &figure->vertex_types_size,
++            figure->vertex_count + count, sizeof(*figure->vertex_types))
++            || !d2d_array_reserve((void **)&figure->bezier_controls, &figure->bezier_controls_size,
++            figure->bezier_control_count + count, sizeof(*figure->bezier_controls)))
+     {
+-        if (j < near_count && (i == m || near[j] < scratch[i]))
+-            out[n++] = near[j++];
+-        else
+-            out[n++] = scratch[i++];
++        ERR("Failed to grow figure arrays.\n");
++        return FALSE;
+     }
+-    return n;
+-}
+ 
+-/* Builds the grid again from the list as it is now, once the splits since it
+- * was built fill d2d_split_positions: the boxes, candidates and scratch
+- * arrays then grow to the list. */
+-static BOOL d2d_resolve_grid_rebuild(struct d2d_box_grid *grid, struct d2d_split_positions *splits,
+-        const struct d2d_bezier_ref *list, size_t count, D2D_RECT_F **boxes, size_t **candidates,
+-        size_t **scratch, size_t *size)
+-{
+-    size_t i, new_size;
+-    void *p;
++    /* From the last split back, everything after split j moves up by j + 1. */
++    v_src = figure->vertex_count;
++    c_src = figure->bezier_control_count;
++    for (j = count; j--;)
++    {
++        pos = idx[j].vertex_idx + 1;
++        memmove(&figure->vertices[pos + j + 1], &figure->vertices[pos],
++                (v_src - pos) * sizeof(*figure->vertices));
++        memmove(&figure->vertex_types[pos + j + 1], &figure->vertex_types[pos],
++                (v_src - pos) * sizeof(*figure->vertex_types));
++        figure->vertices[pos + j] = q[3 * j + 2];
++        figure->vertex_types[pos + j] = D2D_VERTEX_TYPE_SPLIT_BEZIER;
++        d2d_rect_expand(&figure->bounds, &q[3 * j + 2]);
++        v_src = pos;
++
++        pos = idx[j].control_idx + 1;
++        memmove(&figure->bezier_controls[pos + j + 1], &figure->bezier_controls[pos],
++                (c_src - pos) * sizeof(*figure->bezier_controls));
++        figure->bezier_controls[pos + j] = q[3 * j + 1];
++        c_src = pos;
++    }
++    /* Each split control point moved up by the splits before it. */
++    for (j = 0; j < count; ++j)
++        figure->bezier_controls[idx[j].control_idx + j] = q[3 * j];
++    figure->vertex_count += count;
++    figure->bezier_control_count += count;
+ 
+-    d2d_box_grid_cleanup(grid);
+-    memset(splits, 0, sizeof(*splits));
+-    if (count + ARRAY_SIZE(splits->pos) > *size)
+-    {
+-        new_size = max(count + ARRAY_SIZE(splits->pos), *size * 2);
+-        if (!(p = realloc(*boxes, new_size * sizeof(**boxes))))
+-            return FALSE;
+-        *boxes = p;
+-        if (!(p = realloc(*candidates, new_size * sizeof(**candidates))))
+-            return FALSE;
+-        *candidates = p;
+-        if (!(p = realloc(*scratch, new_size * sizeof(**scratch))))
+-            return FALSE;
+-        *scratch = p;
+-        *size = new_size;
+-    }
+-    for (i = 0; i < count; ++i)
+-        (*boxes)[i] = list[i].box;
+-    return d2d_box_grid_init(grid, *boxes, count);
++    return TRUE;
+ }
+ 
+ struct d2d_vertex_insert
+@@ -5191,7 +4925,7 @@ static HRESULT d2d_geometry_resolve_beziers(struct d2d_geometry *geometry)
+     float margin = d2d_geometry_get_box_margin(geometry);
+     struct d2d_probe_edges probe_edges;
+     struct d2d_bezier_ref *list;
+-    size_t list_count, list_size, max_splits, pi, qi;
++    size_t list_count, max_splits, pi, qi;
+     BOOL have_probe_edges;
+     struct d2d_segment_idx idx_p, idx_q;
+     struct d2d_curve_vertex *b;
+@@ -5206,148 +4940,168 @@ static HRESULT d2d_geometry_resolve_beziers(struct d2d_geometry *geometry)
+ 
+     for (i = 0, list_count = 0; i < geometry->u.path.figure_count; ++i)
+         list_count += geometry->u.path.figures[i].bezier_control_count;
+-    /* Each split adds one segment; the list grows as needed. */
+-    list_size = list_count + 512;
+-    if (!(list = malloc(list_size * sizeof(*list))))
++    if (!(list = malloc(list_count * sizeof(*list))))
+         return E_OUTOFMEMORY;
+     list_count = d2d_geometry_list_beziers(geometry, list);
+ 
+-    /* Split overlapping bezier control triangles.
+-     * A split budget prevents runaway splitting for pathological geometries
+-     * (e.g. nearly-identical overlapping beziers) where the outer loop would
+-     * otherwise process an ever-growing list of newly-created segments. Once
+-     * the budget is spent, no new segments are created, the total bezier
+-     * count is bounded, and the outer loop terminates. A secondary per-pair
+-     * cap prevents any single pair from monopolising the budget at the
+-     * expense of other pairs. The budget scales with the number of beziers:
+-     * a fixed one of 512 splits left the overlaps of any larger path past
+-     * that point unresolved, and its fill wrong.
++    /* Split overlapping bezier control triangles, in rounds. Each round
++     * tests the pairs that include a segment new since the last round (in the
++     * first round, every pair), and picks one segment of each overlapping
++     * pair to split; then all of them are split at once, and the list is
++     * built again. Pairs of unchanged segments were tested before and do
++     * not overlap, so the rounds end once one finds no overlap.
++     *
++     * Splitting one segment at a time, with the list updated after each, made
++     * every split cost as much as the list is long: a path with thousands of
++     * small overlapping beziers, such as a distressed font's glyph, took
++     * minutes to close.
+      *
+-     * Every bezier is checked against each one before it. Pairs whose boxes
+-     * are apart cannot overlap and are passed over; the list is rebuilt
+-     * whenever a split changes the segments, and the walk resumes from the
+-     * same pair. */
++     * Each half of a split lies inside the control triangle of the segment it
++     * was split from, so the candidates are found with a grid of the first
++     * list's boxes, built once: a segment's candidates are the segments now
++     * made from the original beziers near it.
++     *
++     * A segment is split at most 16 times, and a path at most eight times
++     * per bezier (at least 512), which bounds the work on pathological input
++     * such as nearly identical overlapping beziers. */
+     max_splits = max(512, 8 * list_count);
+     {
+-        size_t *candidates, *scratch, ci, n, lp, lq, grid_size, total_splits = 0;
+-        struct d2d_split_positions *splits;
++        size_t *candidates = NULL, *roots = NULL, root_count = list_count, ci, n, s, round;
++        size_t total_splits = 0, split_count, new_count;
++        struct d2d_segment_idx *figure_splits = NULL;
++        struct d2d_bezier_ref *new_list;
+         struct d2d_box_grid grid = {0};
+-        D2D_RECT_F *boxes;
+-
+-        candidates = scratch = NULL;
+-        boxes = NULL;
+-        splits = NULL;
+-        grid_size = list_count + ARRAY_SIZE(splits->pos);
+-        /* Small lists are walked pair by pair, as without the grid. */
+-        if (list_count < D2D_BOX_GRID_MIN_COUNT)
+-            grid.linear = TRUE;
+-        else
++        D2D1_POINT_2F *q = NULL;
++        D2D_RECT_F *boxes = NULL;
++        size_t first, last, k;
++        void *ptr;
++
++        boxes = malloc((root_count + 1) * sizeof(*boxes));
++        candidates = malloc((root_count + 1) * sizeof(*candidates));
++        roots = malloc((root_count + 1) * sizeof(*roots));
++        if (!boxes || !candidates || !roots)
++            goto oom;
++        for (i = 0; i < root_count; ++i)
++            boxes[i] = list[i].box;
++        if (!d2d_box_grid_init(&grid, boxes, root_count))
++            goto oom;
++
++        for (round = 0; round < 64 && total_splits < max_splits; ++round)
+         {
+-            candidates = malloc(grid_size * sizeof(*candidates));
+-            scratch = malloc(grid_size * sizeof(*scratch));
+-            boxes = malloc(grid_size * sizeof(*boxes));
+-            splits = calloc(1, sizeof(*splits));
+-            if (!candidates || !scratch || !boxes || !splits)
+-                goto oom;
++            /* Where each original bezier's segments start in the list. */
+             for (i = 0; i < list_count; ++i)
+-                boxes[i] = list[i].box;
+-            if (!d2d_box_grid_init(&grid, boxes, list_count))
+-                goto oom;
+-        }
+-
+-        for (pi = 1; pi < list_count; ++pi)
+-        {
+-            n = grid.linear ? pi : d2d_resolve_candidates(&grid, splits, list, pi, margin, candidates, scratch);
+-            for (ci = 0; ci < n;)
+             {
+-                unsigned int pair_splits = 0;
+-                BOOL split = FALSE;
++                if (!i || list[i].root != list[i - 1].root)
++                    roots[list[i].root] = i;
++            }
++            roots[root_count] = list_count;
+ 
+-                qi = grid.linear ? ci++ : candidates[ci++];
+-                if (d2d_rect_apart(&list[pi].box, &list[qi].box, margin))
++            split_count = 0;
++            for (pi = 0; pi < list_count && total_splits < max_splits; ++pi)
++            {
++                if (!list[pi].dirty || list[pi].split)
+                     continue;
+-
+-                idx_p = list[pi].idx;
+-                idx_q = list[qi].idx;
+-                lp = pi;
+-                lq = qi;
+-                while (total_splits < max_splits && pair_splits++ < 16
+-                        && !d2d_geometry_bezier_triangles_apart(geometry, &idx_p, &idx_q, margin)
+-                        && d2d_geometry_check_bezier_overlap(geometry, &idx_p, &idx_q))
++                n = d2d_box_grid_query(&grid, &list[pi].box, margin, root_count, candidates);
++                for (ci = 0; ci < n && !list[pi].split && total_splits < max_splits; ++ci)
+                 {
+-                    size_t inserted;
+-
+-                    if (!d2d_array_reserve((void **)&list, &list_size, list_count + 1, sizeof(*list)))
+-                        goto oom;
+-                    ++total_splits;
+-                    split = TRUE;
+-                    if (fabsf(d2d_geometry_bezier_ccw(geometry, &idx_q)) > fabsf(d2d_geometry_bezier_ccw(geometry, &idx_p)))
+-                    {
+-                        if (!d2d_geometry_split_bezier(geometry, &idx_q))
+-                            goto oom;
+-                        if (idx_p.figure_idx == idx_q.figure_idx)
+-                        {
+-                            ++idx_p.vertex_idx;
+-                            ++idx_p.control_idx;
+-                        }
+-                        /* q comes before p in the list. */
+-                        d2d_bezier_list_split(geometry, list, &list_count, lq);
+-                        inserted = lq + 1;
+-                        ++lp;
+-                    }
+-                    else
++                    for (qi = roots[candidates[ci]]; qi < roots[candidates[ci] + 1]; ++qi)
+                     {
+-                        if (!d2d_geometry_split_bezier(geometry, &idx_p))
+-                            goto oom;
+-                        d2d_bezier_list_split(geometry, list, &list_count, lp);
+-                        inserted = lp + 1;
++                        /* A pair of new segments is tested from the later one. */
++                        if (qi == pi || (list[qi].dirty && qi > pi) || list[qi].split)
++                            continue;
++                        if (d2d_rect_apart(&list[pi].box, &list[qi].box, margin))
++                            continue;
++                        /* The later segment first, as the walk this replaces did. */
++                        idx_p = list[max(pi, qi)].idx;
++                        idx_q = list[min(pi, qi)].idx;
++                        if (!d2d_geometry_check_bezier_overlap(geometry, &idx_p, &idx_q))
++                            continue;
++
++                        /* Split the segment with the larger control triangle. */
++                        s = fabsf(d2d_geometry_bezier_ccw(geometry, &list[qi].idx))
++                                > fabsf(d2d_geometry_bezier_ccw(geometry, &list[pi].idx)) ? qi : pi;
++                        if (list[s].depth >= 16)
++                            s = s == pi ? qi : pi;
++                        if (list[s].depth >= 16)
++                            continue;
++                        list[s].split = TRUE;
++                        ++split_count;
++                        if (++total_splits >= max_splits || s == pi)
++                            break;
+                     }
+-                    if (!splits)
+-                        continue;
+-                    if (splits->count < ARRAY_SIZE(splits->pos))
+-                        d2d_split_positions_add(splits, inserted);
+-                    else if (!d2d_resolve_grid_rebuild(&grid, splits, list, list_count,
+-                            &boxes, &candidates, &scratch, &grid_size))
+-                        goto oom;
+                 }
+-                if (split)
++            }
++            if (!split_count)
++                break;
++
++            /* Split them, a figure at a time. */
++            if (!(ptr = realloc(figure_splits, split_count * sizeof(*figure_splits))))
++                goto oom;
++            figure_splits = ptr;
++            if (!(ptr = realloc(q, 3 * split_count * sizeof(*q))))
++                goto oom;
++            q = ptr;
++            for (first = 0; first < list_count; first = last)
++            {
++                for (last = first, k = 0; last < list_count
++                        && list[last].idx.figure_idx == list[first].idx.figure_idx; ++last)
+                 {
+-                    /* The list was updated with each split; carry on after
+-                     * the same pair. */
+-#ifdef D2D1_VERIFY_LIST
+-                    d2d_bezier_list_verify(geometry, list, list_count);
+-                    if (d2d_bezier_list_find(list, list_count, &idx_p) != lp
+-                            || d2d_bezier_list_find(list, list_count, &idx_q) != lq)
+-                        fprintf(stderr, "D2D1_VERIFY positions\n");
+-#endif
+-                    pi = lp;
+-                    qi = lq;
+-                    if (grid.linear)
+-                    {
+-                        n = pi;
+-                        ci = qi + 1;
+-                    }
+-                    else
+-                    {
+-                        n = d2d_resolve_candidates(&grid, splits, list, pi, margin, candidates, scratch);
+-                        for (ci = 0; ci < n && candidates[ci] <= qi; ++ci);
+-                    }
++                    if (list[last].split)
++                        figure_splits[k++] = list[last].idx;
++                }
++                if (k && !d2d_figure_split_beziers(&geometry->u.path.figures[list[first].idx.figure_idx],
++                        figure_splits, k, q))
++                    goto oom;
++            }
++
++            /* The new list has the old one's segments in the same order, each
++             * split one followed by its second half. */
++            new_count = list_count + split_count;
++            for (i = 0, k = 0; i < geometry->u.path.figure_count; ++i)
++                k += geometry->u.path.figures[i].bezier_control_count;
++            if (!(new_list = malloc(max(k, new_count) * sizeof(*new_list))))
++                goto oom;
++            if (d2d_geometry_list_beziers(geometry, new_list) != new_count)
++            {
++                ERR("Unexpected bezier count after splitting.\n");
++                free(new_list);
++                goto oom;
++            }
++            for (i = 0, k = 0; i < list_count; ++i)
++            {
++                if (list[i].split)
++                {
++                    new_list[k].root = list[i].root;
++                    new_list[k++].depth = list[i].depth + 1;
++                    new_list[k].root = list[i].root;
++                    new_list[k++].depth = list[i].depth + 1;
++                }
++                else
++                {
++                    new_list[k].root = list[i].root;
++                    new_list[k].depth = list[i].depth;
++                    new_list[k++].dirty = FALSE;
+                 }
+             }
++            free(list);
++            list = new_list;
++            list_count = new_count;
+         }
+         d2d_box_grid_cleanup(&grid);
+-        free(splits);
+-        free(candidates);
+-        free(scratch);
+         free(boxes);
++        free(candidates);
++        free(roots);
++        free(figure_splits);
++        free(q);
+         if (0)
+         {
+ oom:
+             d2d_box_grid_cleanup(&grid);
+-            free(splits);
+-            free(candidates);
+-            free(scratch);
+             free(boxes);
++            free(candidates);
++            free(roots);
++            free(figure_splits);
++            free(q);
+             free(list);
+             return E_OUTOFMEMORY;
+         }

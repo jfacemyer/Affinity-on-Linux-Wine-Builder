@@ -1,0 +1,45 @@
+From 7965fdc5a51e91e31b62d18f2467dc77a06752f9 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:47:25 -0500
+Subject: [PATCH] widl: Sort the GenericParam table.
+
+ECMA-335 II.22 requires GenericParam rows to be sorted by Owner, then
+Number, and the tables header marks the table as sorted. The rows widl
+emits are already in that order, since each parameterized interface's
+parameters are added in order right after its TypeDef row, but nothing
+kept it so: add the table to sort_tables() like the other sorted
+tables. The output does not change.
+---
+ tools/widl/metadata.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/tools/widl/metadata.c b/tools/widl/metadata.c
+index 319f7faa001a177e0ff0e15cd740aede7e026cd2..05e06a1fcc604219dc7622af94c595b6ce1c5201 100644
+--- a/tools/widl/metadata.c
++++ b/tools/widl/metadata.c
+@@ -949,6 +949,17 @@ static UINT add_genericparam_row( UINT owner, UINT number, UINT flags, UINT name
+     return add_row( TABLE_GENERICPARAM, (const BYTE *)&row, sizeof(row) );
+ }
+ 
++/* sorted by owner, number */
++static int cmp_genericparam_row( const void *a, const void *b )
++{
++    const struct genericparam_row *row = a, *row2 = b;
++    if (row->owner > row2->owner) return 1;
++    if (row->owner < row2->owner) return -1;
++    if (row->number > row2->number) return 1;
++    if (row->number < row2->number) return -1;
++    return 0;
++}
++
+ static void serialize_genericparam_table( void )
+ {
+     const struct genericparam_row *row = (const struct genericparam_row *)current_winmd->tables[TABLE_GENERICPARAM].ptr;
+@@ -3810,6 +3821,7 @@ static const struct {
+     [TABLE_CONSTANT] = { sizeof(struct constant_row), cmp_constant_row },
+     [TABLE_CUSTOMATTRIBUTE] = { sizeof(struct customattribute_row), cmp_customattribute_row },
+     [TABLE_METHODSEMANTICS] = { sizeof(struct methodsemantics_row), cmp_methodsemantics_row },
++    [TABLE_GENERICPARAM] = { sizeof(struct genericparam_row), cmp_genericparam_row },
+ };
+ 
+ static void sort_tables( void )

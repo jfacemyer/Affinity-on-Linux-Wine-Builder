@@ -1,0 +1,35 @@
+From 490ae2dafac2f5210c858998be748b99a8b643db Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:47:06 -0500
+Subject: [PATCH] shell32: Create the user's Desktop folder when the desktop
+ folder needs it.
+
+The desktop shell folder asks for CSIDL_DESKTOPDIRECTORY without
+CSIDL_FLAG_CREATE, so SHGetDesktopFolder fails with E_UNEXPECTED when
+C:\users\<user>\Desktop does not exist. That happens in a prefix whose
+profile folders were never created, and it breaks everything built on
+the desktop folder: the file dialogs, SHBrowseForFolder, parsing of
+display names.
+
+The desktop is the root of the shell namespace and has to exist, so ask
+for the folder to be created, as create_extra_folders already does for
+the folders it needs. SHGetFolderPath then makes it the same way
+wineboot does, as a link to the XDG desktop directory where there is
+one.
+---
+ dlls/shell32/shfldr_desktop.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/shell32/shfldr_desktop.c b/dlls/shell32/shfldr_desktop.c
+index 49de36aa741a2398dad50a7deb76a04e97dad509..22abbeab502c5c8bb7f89e6ae8cac93d0ac74404 100644
+--- a/dlls/shell32/shfldr_desktop.c
++++ b/dlls/shell32/shfldr_desktop.c
+@@ -914,7 +914,7 @@ HRESULT WINAPI ISF_Desktop_Constructor (
+     {
+         IDesktopFolderImpl *sf;
+ 
+-        if (!SHGetSpecialFolderPathW( 0, szMyPath, CSIDL_DESKTOPDIRECTORY, FALSE ))
++        if (!SHGetSpecialFolderPathW( 0, szMyPath, CSIDL_DESKTOPDIRECTORY, TRUE ))
+             return E_UNEXPECTED;
+ 
+         sf = LocalAlloc( LMEM_ZEROINIT, sizeof (IDesktopFolderImpl) );

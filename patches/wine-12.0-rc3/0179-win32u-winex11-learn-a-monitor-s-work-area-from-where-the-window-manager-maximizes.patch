@@ -1,0 +1,499 @@
+From c780753ac2b2bda976530f5a613521022e4c50ca Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 07:45:08 -0500
+Subject: [PATCH] win32u, winex11: Learn a monitor's work area from where the
+ window manager maximizes.
+
+X11 offers one work area for the whole desktop, _NET_WORKAREA, unless the
+window manager publishes _GTK_WORKAREAS_D0, which KWin does not. With a panel
+of a different height on each monitor, KWin's _NET_WORKAREA starts below the
+taller one, so on the monitor with the shorter panel Win32 reported a work
+area that starts lower than the area KWin gives maximized windows there. A
+maximized window was then sized for Win32's area and left a strip of desktop
+between itself and the panel.
+
+When the window manager places a window it was asked to maximize, without
+decorations and not fullscreen, by itself (a config notify after the
+maximize request and before any config request since), and that rect lies
+inside one monitor and holds at least the work area X11 reports for it, take
+it as the monitor's work area: GetMonitorInfo and SPI_GETWORKAREA report it
+from then on, in that process. The thread that learned it maximizes its
+maximized windows again to the new area, and the process' top-level windows
+get WM_SETTINGCHANGE with SPI_SETWORKAREA.
+
+The window manager's config notify usually comes right behind the
+_NET_WM_STATE change that completes the maximize, so winex11 looks for it in
+the event queue then, and asks for the window manager's rect instead of one
+sized for the old area: KWin may keep a maximized window where a client asks
+and then refuse to move it back.
+
+What was learned is used only while the monitor and the work area X11
+reports for it stay the same. A maximized window that spans the reported
+work area one way but not the other (the panel grew, or the window has size
+limits) makes it forget.
+---
+ dlls/win32u/message.c        |   2 +
+ dlls/win32u/sysparams.c      | 138 ++++++++++++++++++++++++++++++++++-
+ dlls/win32u/win32u_private.h |   2 +
+ dlls/win32u/window.c         |  22 ++++++
+ dlls/winex11.drv/event.c     |  74 ++++++++++++++++---
+ dlls/winex11.drv/window.c    |  43 +++++++++++
+ dlls/winex11.drv/x11drv.h    |   4 +
+ include/wine/gdi_driver.h    |   3 +
+ 8 files changed, 278 insertions(+), 10 deletions(-)
+
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index 53863c675eb640a3d5c92cfaf33e46d888278548..483c1899af7030cf16f67217c68a1c26a859796b 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2233,6 +2233,8 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+         RECT window_rect;
+         HWND foreground;
+ 
++        /* the host may have shown a monitor's work area to be another than it reported */
++        notify_work_area_change();
+         if (!user_driver->pGetWindowStateUpdates( hwnd, &state_cmd, &swp_flags, &window_rect, &foreground )) goto unlock;
+         window_rect = map_rect_raw_to_virt( window_rect, get_thread_dpi() );
+ 
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 08cb79046faf6fbe7340c68f9282eb63bcd65a24..ee75083dc32744d90a8898000ffdca0607dbef55 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2470,11 +2470,49 @@ static RECT monitor_get_rect( struct monitor *monitor, UINT dpi, MONITOR_DPI_TYP
+     return map_dpi_rect( rect, scale.num, dpi * scale.den );
+ }
+ 
++/* Work areas learned from where the host window manager puts a maximized window, in raw
++ * coordinates. The host may only offer one work area for the whole desktop (X11's _NET_WORKAREA),
++ * which on a monitor with a smaller panel than another is smaller than the area the window
++ * manager gives maximized windows there. Each is kept only while the monitor and the work area
++ * the host reports for it are the ones it was learned for. */
++struct learned_work_area
++{
++    RECT monitor;   /* the monitor's rect */
++    RECT host;      /* the work area the host reported for it */
++    RECT work;      /* the work area its window manager uses */
++};
++static struct learned_work_area learned_work_areas[8];
++static UINT learned_work_area_count;
++static LONG work_area_changed;  /* thread that learned a changed work area */
++
++/* display_lock must be held */
++static struct learned_work_area *find_learned_work_area( struct monitor *monitor )
++{
++    RECT rect = monitor_get_rect( monitor, 0, MDT_RAW_DPI );
++    UINT i;
++
++    for (i = 0; i < learned_work_area_count; i++)
++    {
++        struct learned_work_area *area = &learned_work_areas[i];
++        if (EqualRect( &area->monitor, &rect ) && EqualRect( &area->host, &monitor->rc_work )) return area;
++    }
++    return NULL;
++}
++
++/* display_lock must be held */
++static RECT monitor_get_work_area( struct monitor *monitor )
++{
++    struct learned_work_area *area;
++
++    if ((area = find_learned_work_area( monitor ))) return area->work;
++    return monitor->rc_work;
++}
++
+ /* display_lock must be held */
+ static void monitor_get_info( struct monitor *monitor, MONITORINFO *info, UINT dpi )
+ {
+     info->rcMonitor = monitor_get_rect( monitor, dpi, MDT_DEFAULT );
+-    info->rcWork = map_monitor_rect_raw_to_virt( monitor, monitor->rc_work, dpi );
++    info->rcWork = map_monitor_rect_raw_to_virt( monitor, monitor_get_work_area( monitor ), dpi );
+     intersect_rect( &info->rcWork, &info->rcWork, &info->rcMonitor );
+     info->dwFlags = is_monitor_primary( monitor ) ? MONITORINFOF_PRIMARY : 0;
+ 
+@@ -7059,6 +7097,104 @@ BOOL WINAPI NtUserSystemParametersInfo( UINT action, UINT val, void *ptr, UINT w
+ #undef WINE_SPI_WARN
+ }
+ 
++/***********************************************************************
++ *           learn_host_work_area
++ *
++ * Called by the host driver when its window manager has placed a maximized window, without
++ * decorations, at rect (raw virtual screen coordinates). If rect is inside one monitor and holds
++ * at least the work area the host reports for it, that is the monitor's real work area, and
++ * GetMonitorInfo reports it from now on. A maximized window inside the monitor that spans that
++ * work area one way but not the other makes it forget what it learned. Returns TRUE when the
++ * monitor's work area changed.
++ */
++BOOL learn_host_work_area( const RECT *rect )
++{
++    struct learned_work_area *area;
++    struct monitor *monitor;
++    RECT monitor_rect, host, current;
++    BOOL changed = FALSE;
++
++    if (!lock_display_devices( FALSE )) return FALSE;
++
++    LIST_FOR_EACH_ENTRY( monitor, &monitors, struct monitor, entry )
++    {
++        if (!is_monitor_active( monitor ) || monitor->is_clone) continue;
++        monitor_rect = monitor_get_rect( monitor, 0, MDT_RAW_DPI );
++        if (rect->left < monitor_rect.left || rect->top < monitor_rect.top ||
++            rect->right > monitor_rect.right || rect->bottom > monitor_rect.bottom) continue;
++
++        area = find_learned_work_area( monitor );
++        if (!intersect_rect( &host, &monitor->rc_work, &monitor_rect )) break;
++        if (rect->left > host.left || rect->top > host.top || rect->right < host.right || rect->bottom < host.bottom)
++        {
++            /* Less than the host reports: a window with size limits, or the window manager's
++             * area shrank since; trust the host again. Not for a rect that is short of it both
++             * ways: that is no maximized window, but a stale config from before. */
++            if (area && ((rect->left <= host.left && rect->right >= host.right) ||
++                         (rect->top <= host.top && rect->bottom >= host.bottom)))
++            {
++                TRACE( "monitor %s, forgetting work area %s\n", wine_dbgstr_rect( &monitor_rect ),
++                       wine_dbgstr_rect( &area->work ) );
++                *area = learned_work_areas[--learned_work_area_count];
++                changed = TRUE;
++            }
++            break;
++        }
++
++        current = area ? area->work : host;
++        if (EqualRect( &current, rect )) break;
++
++        if (!area)
++        {
++            if (learned_work_area_count == ARRAY_SIZE(learned_work_areas))
++            {
++                memmove( learned_work_areas, learned_work_areas + 1,
++                         sizeof(learned_work_areas) - sizeof(*learned_work_areas) );
++                learned_work_area_count--;
++            }
++            area = &learned_work_areas[learned_work_area_count++];
++        }
++        area->monitor = monitor_rect;
++        area->host = monitor->rc_work;
++        area->work = *rect;
++        TRACE( "monitor %s, host work area %s, learned %s\n", wine_dbgstr_rect( &monitor_rect ),
++               wine_dbgstr_rect( &monitor->rc_work ), wine_dbgstr_rect( rect ) );
++        changed = TRUE;
++        break;
++    }
++
++    if (changed) spi_loaded[SPI_SETWORKAREA_IDX] = FALSE;
++    unlock_display_devices();
++
++    /* the window was maximized for the old area; its thread maximizes it again */
++    if (changed) InterlockedExchange( &work_area_changed, GetCurrentThreadId() );
++    return changed;
++}
++
++/* After a work area was learned, maximize this thread's maximized windows again, to the new
++ * area, and tell this process' top-level windows, as for SPI_SETWORKAREA. Called from the message
++ * loop, not from host event handling. */
++void notify_work_area_change(void)
++{
++    static const WCHAR emptyW[1];
++    DWORD pid, tid, current = GetCurrentProcessId();
++    UINT i, style;
++    HWND *list;
++
++    if (InterlockedCompareExchange( &work_area_changed, 0, GetCurrentThreadId() ) != GetCurrentThreadId()) return;
++    if (!(list = list_window_children( get_desktop_window() ))) return;
++    for (i = 0; list[i]; i++)
++    {
++        if (!(tid = get_window_thread( list[i], &pid )) || pid != current) continue;
++        style = get_window_long( list[i], GWL_STYLE );
++        if (tid == GetCurrentThreadId() && (style & (WS_MAXIMIZE | WS_MINIMIZE | WS_VISIBLE)) == (WS_MAXIMIZE | WS_VISIBLE))
++            maximize_to_work_area( list[i] );
++        send_message_timeout( list[i], WM_SETTINGCHANGE, SPI_SETWORKAREA, (LPARAM)emptyW,
++                              SMTO_ABORTIFHUNG, 500, FALSE );
++    }
++    free( list );
++}
++
+ int get_system_metrics( int index )
+ {
+     NONCLIENTMETRICSW ncm;
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index bf54fba02f487d692fee4d35edf5cd9fbf2416ab..baf19dba09b2925885c49d9afcaeed1a9684f5e7 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -202,6 +202,7 @@ extern MONITORINFO monitor_info_from_rect( RECT rect, UINT dpi );
+ extern MONITORINFO monitor_info_from_window( HWND hwnd, UINT flags );
+ extern UINT monitor_dpi_from_rect( RECT rect, UINT dpi, struct ratio *scale );
+ extern BOOL update_display_cache( BOOL force );
++extern void notify_work_area_change(void);
+ extern void reset_monitor_update_serial(void);
+ extern void user_lock(void);
+ extern void user_unlock(void);
+@@ -312,6 +313,7 @@ extern HWND get_hwnd_message_parent(void);
+ extern UINT get_window_dpi_awareness_context( HWND hwnd );
+ extern MINMAXINFO get_min_max_info( HWND hwnd );
+ extern HWND get_next_active_window( HWND hwnd, BOOL popups );
++extern void maximize_to_work_area( HWND hwnd );
+ extern HWND get_window_relative( HWND hwnd, UINT rel );
+ extern DWORD get_window_thread( HWND hwnd, DWORD *process );
+ extern HWND is_current_process_window( HWND hwnd );
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index ce3ffbac8f8e7423df5ed3d0438f1c5a0961bca1..2e3c552f3c848b71cbe3b9039bc3e679381cec71 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -4808,6 +4808,28 @@ MINMAXINFO get_min_max_info( HWND hwnd )
+     return minmax;
+ }
+ 
++/* Maximize a maximized window again, to its monitor's work area as it is now: the work area
++ * changed under it. Its maximized position was where the old work area began. */
++void maximize_to_work_area( HWND hwnd )
++{
++    MINMAXINFO minmax;
++    RECT rect, max_rect;
++    WND *win;
++
++    if ((win = get_win_ptr( hwnd )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
++    {
++        win->max_pos.x = win->max_pos.y = -1;
++        release_win_ptr( win );
++    }
++    minmax = get_min_max_info( hwnd );
++    SetRect( &max_rect, minmax.ptMaxPosition.x, minmax.ptMaxPosition.y,
++             minmax.ptMaxPosition.x + minmax.ptMaxSize.x, minmax.ptMaxPosition.y + minmax.ptMaxSize.y );
++    if (!get_window_rect( hwnd, &rect, get_thread_dpi() ) || EqualRect( &rect, &max_rect )) return;
++    TRACE( "hwnd %p, maximized %s -> %s\n", hwnd, wine_dbgstr_rect( &rect ), wine_dbgstr_rect( &max_rect ) );
++    NtUserSetWindowPos( hwnd, 0, max_rect.left, max_rect.top, max_rect.right - max_rect.left,
++                        max_rect.bottom - max_rect.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER );
++}
++
+ static POINT get_first_minimized_child_pos( const RECT *parent, const MINIMIZEDMETRICS *mm,
+                                             int width, int height )
+ {
+diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
+index 235b9826dfd28a412875c1273acee4e6348b24c5..e6eaa8336786c9813e47ca396823adc679096a9f 100644
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -1024,16 +1024,72 @@ static BOOL X11DRV_ReparentNotify( HWND hwnd, XEvent *xev )
+     return TRUE;
+ }
+ 
++/* the rect of a ConfigureNotify, in virtual screen coordinates */
++static RECT config_event_rect( struct x11drv_win_data *data, const XConfigureEvent *event )
++{
++    SIZE size = {event->width, event->height};
++    POINT pos = {event->x, event->y};
++    RECT rect;
++
++    /* synthetic events are already in absolute coordinates */
++    if (!event->send_event) pos = host_window_map_point( data->parent, event->x, event->y );
++    else if (is_virtual_desktop()) FIXME( "synthetic event mapping not implemented\n" );
++
++    pos = root_to_virtual_screen( pos.x, pos.y );
++    if (size.cx == 1 && size.cy == 1 && IsRectEmpty( &data->rects.window )) size.cx = size.cy = 0;
++    SetRect( &rect, pos.x, pos.y, pos.x + size.cx, pos.y + size.cy );
++    return rect;
++}
++
++struct peek_config
++{
++    Window window;
++    unsigned long serial;
++    XConfigureEvent event;
++    BOOL found;
++};
++
++static Bool peek_config_event( Display *display, XEvent *event, XPointer arg )
++{
++    struct peek_config *peek = (struct peek_config *)arg;
++
++    if (event->type == ConfigureNotify && event->xconfigure.window == peek->window &&
++        event->xany.serial >= peek->serial)
++    {
++        peek->event = event->xconfigure;
++        peek->found = TRUE;
++    }
++    return False; /* leave every event in the queue */
++}
++
++/***********************************************************************
++ *		peek_wm_maximized_config
++ *
++ * When the window manager reports a window maximized, its config notify for the place it gave
++ * the window may already be queued behind. Find it without taking it from the queue, so the
++ * work area it shows is known before the window asks for a config of its own.
++ */
++BOOL peek_wm_maximized_config( struct x11drv_win_data *data, RECT *rect )
++{
++    struct peek_config peek = {.window = data->whole_window, .serial = data->maximize_serial};
++    XEvent event;
++
++    if (!data->whole_window || !data->maximize_serial) return FALSE;
++    XCheckIfEvent( data->display, &event, peek_config_event, (XPointer)&peek );
++    if (!peek.found) return FALSE;
++    *rect = config_event_rect( data, &peek.event );
++    return window_wm_maximized_config( data, peek.event.serial, rect );
++}
++
+ /***********************************************************************
+  *		X11DRV_ConfigureNotify
+  */
+ static BOOL X11DRV_ConfigureNotify( HWND hwnd, XEvent *xev )
+ {
+     XConfigureEvent *event = &xev->xconfigure;
+-    SIZE size = {event->width, event->height};
+     struct x11drv_win_data *data;
++    BOOL learn;
+     RECT rect;
+-    POINT pos = {event->x, event->y};
+ 
+     if (!hwnd) return FALSE;
+     if (!(data = get_win_data( hwnd ))) return FALSE;
+@@ -1045,17 +1101,17 @@ static BOOL X11DRV_ConfigureNotify( HWND hwnd, XEvent *xev )
+         host_window_configure_child( data->parent, data->whole_window, rect, event->send_event );
+     }
+ 
+-    /* synthetic events are already in absolute coordinates */
+-    if (!event->send_event) pos = host_window_map_point( data->parent, event->x, event->y );
+-    else if (is_virtual_desktop()) FIXME( "synthetic event mapping not implemented\n" );
+-
+-    pos = root_to_virtual_screen( pos.x, pos.y );
+-    if (size.cx == 1 && size.cy == 1 && IsRectEmpty( &data->rects.window )) size.cx = size.cy = 0;
+-    SetRect( &rect, pos.x, pos.y, pos.x + size.cx, pos.y + size.cy );
++    rect = config_event_rect( data, event );
++    learn = window_wm_maximized_config( data, event->serial, &rect );
+     window_configure_notify( data, event->serial, &rect );
+ 
+     release_win_data( data );
+ 
++    /* The window manager maximized the window to an area of its own. If that shows the monitor's
++     * work area to be another than X11 reported, win32u reports it from now on, and maximizes the
++     * window again to it. Usually already learned in window_net_wm_state_notify(). */
++    if (learn) learn_host_work_area( &rect );
++
+     return NtUserPostMessage( hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0 );
+ }
+ 
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 62f71db9b433bb3c16f60af55e1190b58ef60d07..2d012d0141c0fe3c1a62715a1259f48fe8c91dc3 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1393,6 +1393,11 @@ static void window_set_net_wm_state( struct x11drv_win_data *data, UINT new_stat
+ 
+         data->pending_state.net_wm_state = new_state;
+         data->net_wm_state_serial = NextRequest( data->display );
++        if (new_state & (1 << NET_WM_STATE_MAXIMIZED))
++        {
++            data->maximize_serial = data->net_wm_state_serial;
++            data->maximize_config_serial = 0;
++        }
+         TRACE( "window %p/%lx, requesting _NET_WM_STATE %#x serial %lu\n", data->hwnd, data->whole_window,
+                data->pending_state.net_wm_state, data->net_wm_state_serial );
+         XChangeProperty( data->display, data->whole_window, x11drv_atom(_NET_WM_STATE), XA_ATOM,
+@@ -1427,6 +1432,11 @@ static void window_set_net_wm_state( struct x11drv_win_data *data, UINT new_stat
+              * config we requested no longer tells what it has: request the whole of the next */
+             if (i == NET_WM_STATE_MAXIMIZED) data->config_after_state = TRUE;
+             data->net_wm_state_serial = NextRequest( data->display );
++            if (i == NET_WM_STATE_MAXIMIZED && (new_state & (1 << i)))
++            {
++                data->maximize_serial = data->net_wm_state_serial;
++                data->maximize_config_serial = 0;
++            }
+             TRACE( "window %p/%lx, requesting _NET_WM_STATE %#x serial %lu\n", data->hwnd, data->whole_window,
+                    data->pending_state.net_wm_state, data->net_wm_state_serial );
+             XSendEvent( data->display, DefaultRootWindow( data->display ), False,
+@@ -1528,6 +1538,7 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
+     data->pending_state.above = above;
+     data->config_after_state = FALSE;
+     data->configure_serial = NextRequest( data->display );
++    if (data->maximize_serial && !data->maximize_config_serial) data->maximize_config_serial = data->configure_serial;
+     TRACE( "window %p/%lx, requesting config %s mask %#x above %u, serial %lu\n", data->hwnd, data->whole_window,
+            wine_dbgstr_rect(new_rect), mask, above, data->configure_serial );
+     XReconfigureWMWindow( data->display, data->whole_window, data->vis.screen, mask, &changes );
+@@ -2045,6 +2056,7 @@ void window_net_wm_state_notify( struct x11drv_win_data *data, unsigned long ser
+     UINT *desired = &data->desired_state.net_wm_state, *pending = &data->pending_state.net_wm_state, *current = &data->current_state.net_wm_state;
+     unsigned long *expect_serial = &data->net_wm_state_serial;
+     const char *expected, *received, *prefix;
++    RECT rect;
+ 
+     prefix = wine_dbg_sprintf( "window %p/%lx ", data->hwnd, data->whole_window );
+     received = wine_dbg_sprintf( "_NET_WM_STATE %#x/%lu", value, serial );
+@@ -2054,6 +2066,17 @@ void window_net_wm_state_notify( struct x11drv_win_data *data, unsigned long ser
+                               current, expected, prefix, received, NULL ))
+         return;
+ 
++    /* The window manager may already have placed the window it maximized. If that shows the
++     * monitor's work area to be another than X11 reported, keep that place, instead of asking for
++     * one sized for the old area that the window manager may then keep; win32u maximizes the
++     * window again to the new area. */
++    if ((*current & (1 << NET_WM_STATE_MAXIMIZED)) && peek_wm_maximized_config( data, &rect ) &&
++        learn_host_work_area( &rect ))
++    {
++        TRACE( "%skeeping the window manager's maximized config %s\n", prefix, wine_dbgstr_rect( &rect ) );
++        data->desired_state.rect = rect;
++    }
++
+     /* send any pending changes from the desired state */
+     window_request_desired_state( data );
+ }
+@@ -2104,6 +2127,26 @@ void window_wm_normal_hints_notify( struct x11drv_win_data *data, unsigned long
+                          current, expected, prefix, received, NULL );
+ }
+ 
++/* Whether a config notify is the window manager placing a maximized window by itself. Where it
++ * puts one it does not decorate is the work area it uses on that monitor, which X11 does not
++ * otherwise tell when monitors have different panels: _NET_WORKAREA is one rect for them all. */
++BOOL window_wm_maximized_config( struct x11drv_win_data *data, unsigned long serial, const RECT *value )
++{
++    UINT state = data->net_wm_state_serial ? data->pending_state.net_wm_state : data->current_state.net_wm_state;
++
++    if (!data->managed || data->embedded || !data->whole_window || is_virtual_desktop()) return FALSE;
++    if (data->hwnd == NtUserGetDesktopWindow()) return FALSE;
++    if (!(state & (1 << NET_WM_STATE_MAXIMIZED)) || (state & (1 << NET_WM_STATE_FULLSCREEN))) return FALSE;
++    if (data->desired_state.mwm_hints.decorations || data->pending_state.mwm_hints.decorations) return FALSE;
++    /* only the window manager's own placement: sent after our last request to maximize, and
++     * before any config we requested since, which it may only partly follow */
++    if (!data->maximize_serial || serial < data->maximize_serial) return FALSE;
++    if (data->maximize_config_serial && serial >= data->maximize_config_serial) return FALSE;
++    if (EqualRect( value, &data->pending_state.rect )) return FALSE; /* what we asked for */
++    if (IsRectEmpty( value )) return FALSE;
++    return TRUE;
++}
++
+ void window_configure_notify( struct x11drv_win_data *data, unsigned long serial, const RECT *value )
+ {
+     RECT *desired = &data->desired_state.rect, *pending = &data->pending_state.rect, *current = &data->current_state.rect;
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index 11389df331c47bb206e7738be7e7a2cc4816f2e9..77496b0693ca371e9ffd977bddb68894e6ac2ab5 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -719,6 +719,8 @@ struct x11drv_win_data
+     unsigned long mwm_hints_serial;    /* serial of last pending _MOTIF_WM_HINTS request */
+     unsigned long wm_normal_hints_serial;/* serial of last pending WM_NORMAL_HINTS request */
+     unsigned long configure_serial;    /* serial of last pending configure request */
++    unsigned long maximize_serial;     /* serial of last _NET_WM_STATE request to maximize */
++    unsigned long maximize_config_serial; /* serial of the first configure request after it */
+     unsigned long net_wm_icon_serial;  /* serial of last pending _NET_WM_ICON request */
+     unsigned long state_locks;         /* X11 state requests lock while updating win32 state */
+ };
+@@ -739,6 +741,8 @@ extern void window_wm_hints_notify( struct x11drv_win_data *data, unsigned long
+ extern void window_mwm_hints_notify( struct x11drv_win_data *data, unsigned long serial, const MwmHints *hints );
+ extern void window_wm_normal_hints_notify( struct x11drv_win_data *data, unsigned long serial, const XSizeHints *hints );
+ extern void window_configure_notify( struct x11drv_win_data *data, unsigned long serial, const RECT *rect );
++extern BOOL window_wm_maximized_config( struct x11drv_win_data *data, unsigned long serial, const RECT *rect );
++extern BOOL peek_wm_maximized_config( struct x11drv_win_data *data, RECT *rect );
+ 
+ extern void set_net_active_window( HWND hwnd, HWND previous );
+ extern Window get_net_active_window( Display *display );
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index 16114a9c49f71af40ca94a5c4a79ed29c1c7eda0..2cae2aecd26a57971351c36cca74fee4d2936651 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -340,6 +340,9 @@ W32KAPI void window_surface_add_ref( struct window_surface *surface );
+ W32KAPI void window_surface_release( struct window_surface *surface );
+ W32KAPI void window_surface_set_shape( struct window_surface *surface, HRGN shape_region );
+ 
++/* the host window manager placed a maximized window at rect (raw virtual screen coordinates) */
++W32KAPI BOOL learn_host_work_area( const RECT *rect );
++
+ /* display manager interface, used to initialize display device registry data */
+ 
+ struct pci_id

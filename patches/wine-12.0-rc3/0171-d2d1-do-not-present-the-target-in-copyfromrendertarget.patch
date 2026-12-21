@@ -1,0 +1,138 @@
+From f7012680592bd129e03caee73b296723119ddcf2 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:53:00 -0500
+Subject: [PATCH] d2d1: Do not present the target in CopyFromRenderTarget().
+
+CopyFromRenderTarget() has to draw what the render target has batched
+before it copies the target, and did that with the render target's
+Flush(). For a DC or window render target, Flush() also presents: the
+frame drawn so far was copied to the DC, or shown in the window, in the
+middle of the frame. A DC render target that had been cleared to blue
+put blue in the DC at the copy, before EndDraw().
+
+Draw the batch alone instead.
+---
+ dlls/d2d1/bitmap.c       |  7 ++++---
+ dlls/d2d1/d2d1_private.h |  1 +
+ dlls/d2d1/device.c       | 16 ++++++++++++++++
+ dlls/d2d1/tests/d2d1.c   | 27 +++++++++++++++++++++++++++
+ 4 files changed, 48 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/d2d1/bitmap.c b/dlls/d2d1/bitmap.c
+index 6a152c0f9aea25f001501800fbdbd05a53e260de..35417d7c7210dc5e7df7045913f361aecda5c9f2 100644
+--- a/dlls/d2d1/bitmap.c
++++ b/dlls/d2d1/bitmap.c
+@@ -194,15 +194,16 @@ static HRESULT STDMETHODCALLTYPE d2d_bitmap_CopyFromRenderTarget(ID2D1Bitmap1 *i
+     TRACE("iface %p, dst_point %s, render_target %p, src_rect %s.\n", iface,
+             debug_d2d_point_2u(dst_point), render_target, debug_d2d_rect_u(src_rect));
+ 
+-    /* Draw what the render target has collected but not drawn yet. */
+-    ID2D1RenderTarget_Flush(render_target, NULL, NULL);
+-
+     if (FAILED(hr = ID2D1RenderTarget_QueryInterface(render_target, &IID_ID2D1DeviceContext,
+             (void **)&device_context)))
+     {
+         return hr;
+     }
+ 
++    /* Draw what the render target has collected but not drawn yet. Flush()
++     * would also present a window or DC target, in the middle of its frame. */
++    d2d_device_context_flush_batched(device_context);
++
+     ID2D1DeviceContext_GetTarget(device_context, &target);
+     ID2D1DeviceContext_Release(device_context);
+ 
+diff --git a/dlls/d2d1/d2d1_private.h b/dlls/d2d1/d2d1_private.h
+index 1e526488170a460468003998dc8400141cd9a40b..3cd3cf872f2cc9fa6876fbf6f5e31dfb7361551a 100644
+--- a/dlls/d2d1/d2d1_private.h
++++ b/dlls/d2d1/d2d1_private.h
+@@ -1058,6 +1058,7 @@ void d2d_command_list_push_layer(struct d2d_command_list *command_list, const st
+ void d2d_command_list_pop_layer(struct d2d_command_list *command_list);
+ 
+ void d2d_device_context_flush_draws(struct d2d_device_context *context);
++void d2d_device_context_flush_batched(ID2D1DeviceContext *iface);
+ void d2d_bitmap_flush_draws(struct d2d_bitmap *bitmap);
+ 
+ static inline BOOL d2d_array_reserve(void **elements, size_t *capacity, size_t count, size_t size)
+diff --git a/dlls/d2d1/device.c b/dlls/d2d1/device.c
+index 6f9bf553b18485a64e913301d6dcd4ab56e90fb3..d56ed0852317b68987dfdab23869e6a038fc5b7d 100644
+--- a/dlls/d2d1/device.c
++++ b/dlls/d2d1/device.c
+@@ -4440,6 +4440,22 @@ static HRESULT STDMETHODCALLTYPE d2d_gdi_interop_render_target_ReleaseDC(ID2D1Gd
+     return hr;
+ }
+ 
++/* Draws what the context has batched but not drawn yet, for a reader of its
++ * target. Unlike Flush(), this does not present the target. */
++void d2d_device_context_flush_batched(ID2D1DeviceContext *iface)
++{
++    struct d2d_device_context *context;
++
++    if (!iface || iface->lpVtbl != (const ID2D1DeviceContextVtbl *)&d2d_device_context_vtbl)
++        return;
++    context = impl_from_ID2D1DeviceContext((ID2D1DeviceContext6 *)iface);
++    if (context->cs)
++        EnterCriticalSection(context->cs);
++    d2d_device_context_flush_draws(context);
++    if (context->cs)
++        LeaveCriticalSection(context->cs);
++}
++
+ static const struct ID2D1GdiInteropRenderTargetVtbl d2d_gdi_interop_render_target_vtbl =
+ {
+     d2d_gdi_interop_render_target_QueryInterface,
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index 412c4d0ac741a73f2bb779d9ea8c0717af0e5c22..81c9eceb5fdf356f2c7afb18fa81b17536ceb6d4 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -6673,6 +6673,7 @@ static void test_dc_target(BOOL d3d11)
+         { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_UNKNOWN },
+         { DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED },
+     };
++    D2D1_BITMAP_PROPERTIES bitmap_desc;
+     D2D1_TEXT_ANTIALIAS_MODE text_aa_mode;
+     ID2D1GdiInteropRenderTarget *interop;
+     D2D1_RENDER_TARGET_PROPERTIES desc;
+@@ -6691,6 +6692,7 @@ static void test_dc_target(BOOL d3d11)
+     D2D1_TAG t1, t2;
+     unsigned int i;
+     HDC hdc, hdc2;
++    ID2D1Bitmap *bitmap;
+     HMETAFILE hmf;
+     D2D_RECT_F r;
+     COLORREF clr;
+@@ -6952,6 +6954,31 @@ static void test_dc_target(BOOL d3d11)
+     clr = GetPixel(hdc, 12, 0);
+     ok(clr == RGB(128, 128, 128), "Got unexpected colour 0x%08lx.\n", clr);
+ 
++    /* CopyFromRenderTarget() leaves the DC alone until EndDraw(). */
++    SetRect(&rect, 0, 0, 16, 16);
++    FillRect(hdc, &rect, GetStockObject(GRAY_BRUSH));
++    hr = ID2D1DCRenderTarget_BindDC(rt, hdc, &rect);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    set_size_u(&sizeu, 16, 16);
++    bitmap_desc.pixelFormat = ID2D1DCRenderTarget_GetPixelFormat(rt);
++    bitmap_desc.dpiX = bitmap_desc.dpiY = 96.0f;
++    hr = ID2D1DCRenderTarget_CreateBitmap(rt, sizeu, NULL, 0, &bitmap_desc, &bitmap);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    ID2D1DCRenderTarget_BeginDraw(rt);
++    set_color(&color, 0.0f, 0.0f, 1.0f, 1.0f);
++    ID2D1DCRenderTarget_Clear(rt, &color);
++    hr = ID2D1Bitmap_CopyFromRenderTarget(bitmap, NULL, (ID2D1RenderTarget *)rt, NULL);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    clr = GetPixel(hdc, 0, 0);
++    ok(clr == RGB(128, 128, 128), "Got unexpected colour 0x%08lx.\n", clr);
++    hr = ID2D1DCRenderTarget_EndDraw(rt, NULL, NULL);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++    clr = GetPixel(hdc, 0, 0);
++    ok(clr == RGB(0, 0, 255), "Got unexpected colour 0x%08lx.\n", clr);
++    ID2D1Bitmap_Release(bitmap);
++
+     ID2D1DCRenderTarget_Release(rt);
+ 
+     /* Drawing attempt with no dc. */
+-- 
+2.56.1
+

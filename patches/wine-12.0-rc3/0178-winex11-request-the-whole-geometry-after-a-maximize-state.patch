@@ -1,0 +1,95 @@
+From dd212c5a181bcf8b62d5e77fdacaa00ff0744753 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 06:06:35 -0500
+Subject: [PATCH] winex11: Request the whole geometry after a maximize state
+ change.
+
+window_set_config() only asks for what differs from its last request. When
+the window manager maximizes or restores a window, it places the window
+itself, so that request no longer describes the window. A window restored at
+its monitor's work-area corner, the same position its maximized visible rect
+has, was then sent only a new size; KWin kept the position of its own maximize
+area, which on a monitor with a smaller panel than another is higher than the
+single X11 work area Win32 knows, and Wine took that position over. Affinity
+ended 9 pixels short at the bottom, stopped insetting its client area, and
+hung 5 pixels over the next monitor.
+
+Mark a window whose _NET_WM_STATE_MAXIMIZED is changed, and send its whole
+geometry with the next config request.
+---
+ dlls/winex11.drv/window.c | 12 ++++++++----
+ dlls/winex11.drv/x11drv.h |  1 +
+ 2 files changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 18ff4ab8dbccf030c589697faf70ca5559180836..62f71db9b433bb3c16f60af55e1190b58ef60d07 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1423,6 +1423,9 @@ static void window_set_net_wm_state( struct x11drv_win_data *data, UINT new_stat
+                                      x11drv_atom(_NET_WM_STATE_MAXIMIZED_HORZ) : 0);
+ 
+             data->pending_state.net_wm_state ^= (1 << i);
++            /* the window manager places a window it maximizes or restores itself, so the last
++             * config we requested no longer tells what it has: request the whole of the next */
++            if (i == NET_WM_STATE_MAXIMIZED) data->config_after_state = TRUE;
+             data->net_wm_state_serial = NextRequest( data->display );
+             TRACE( "window %p/%lx, requesting _NET_WM_STATE %#x serial %lu\n", data->hwnd, data->whole_window,
+                    data->pending_state.net_wm_state, data->net_wm_state_serial );
+@@ -1464,7 +1467,7 @@ void window_clear_padding( struct x11drv_win_data *data )
+ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL above )
+ {
+     const RECT *old_rect = &data->pending_state.rect;
+-    BOOL old_above = data->pending_state.above;
++    BOOL old_above = data->pending_state.above, whole = data->config_after_state;
+     XWindowChanges changes;
+     RECT *new_rect = &rect;
+     UINT mask = 0;
+@@ -1479,14 +1482,14 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
+     data->desired_state.above = above;
+     if (data->state_locks) return; /* win32 state is being updated, delay the change */
+     if (!data->whole_window) return; /* no window, nothing to update */
+-    if (EqualRect( old_rect, new_rect ) && (old_above || !above || data->managed)) return; /* rects are the same, no need to be raised, nothing to update */
++    if (EqualRect( old_rect, new_rect ) && !whole && (old_above || !above || data->managed)) return; /* rects are the same, no need to be raised, nothing to update */
+     if (window_needs_config_change_delay( data ))
+     {
+         TRACE( "window %p/%lx is updating _NET_WM_STATE/_MOTIF_WM_HINTS, delaying request\n", data->hwnd, data->whole_window );
+         return;
+     }
+ 
+-    if (old_rect->right - old_rect->left != new_rect->right - new_rect->left ||
++    if (whole || old_rect->right - old_rect->left != new_rect->right - new_rect->left ||
+         old_rect->bottom - old_rect->top != new_rect->bottom - new_rect->top)
+     {
+         changes.width = new_rect->right - new_rect->left;
+@@ -1503,7 +1506,7 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
+         new_rect->bottom = new_rect->top + old_rect->bottom - old_rect->top;
+     }
+ 
+-    if (old_rect->left != new_rect->left || old_rect->top != new_rect->top)
++    if (whole || old_rect->left != new_rect->left || old_rect->top != new_rect->top)
+     {
+         POINT pt = virtual_screen_to_root( new_rect->left, new_rect->top );
+         changes.x = pt.x;
+@@ -1523,6 +1526,7 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
+ 
+     data->pending_state.rect = *new_rect;
+     data->pending_state.above = above;
++    data->config_after_state = FALSE;
+     data->configure_serial = NextRequest( data->display );
+     TRACE( "window %p/%lx, requesting config %s mask %#x above %u, serial %lu\n", data->hwnd, data->whole_window,
+            wine_dbgstr_rect(new_rect), mask, above, data->configure_serial );
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index b4eb4e17ff6e41b3e6a0a51716ef41508b371e45..11389df331c47bb206e7738be7e7a2cc4816f2e9 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -702,6 +702,7 @@ struct x11drv_win_data
+     UINT        parent_invalid : 1; /* is the parent host window possibly invalid */
+     UINT        reparenting : 1; /* window is being reparented, likely from a decoration change */
+     UINT        is_resizable : 1; /* window is allowed to be resized by the window manager */
++    UINT        config_after_state : 1; /* the window manager placed the window for a _NET_WM_STATE change */
+     Window      embedder;       /* window id of embedder */
+     Pixmap         icon_pixmap;
+     Pixmap         icon_mask;
+-- 
+2.56.1
+

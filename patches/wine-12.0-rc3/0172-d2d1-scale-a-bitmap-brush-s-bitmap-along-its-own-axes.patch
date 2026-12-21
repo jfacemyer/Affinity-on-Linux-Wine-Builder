@@ -1,0 +1,142 @@
+From 039d2a0cf0c386e393a79bb00b3675fc78583265 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 21:58:49 -0500
+Subject: [PATCH] d2d1: Scale a bitmap brush's bitmap along its own axes.
+
+The bitmap brush constants map a point to the bitmap's normalized
+coordinates through the inverse of the brush transform, after scaling
+the transform for the bitmap's size. The width scaled the transform's
+first column and the height its second, which scales the result's x
+and y rather than the bitmap's own axes: right only while the brush
+transform neither rotates nor skews, or the bitmap is square. An 8 x 2
+bitmap under a 90 degree rotation showed its left half over a quarter
+of the height instead of half.
+
+Scale the rows instead: the bitmap's width along its x axis and its
+height along its y axis, before the brush transform.
+---
+ dlls/d2d1/brush.c      |  8 +++--
+ dlls/d2d1/tests/d2d1.c | 73 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 78 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/d2d1/brush.c b/dlls/d2d1/brush.c
+index 496e2b29556cc37079d619125aaae622a8d06d74..f0d08ba77e1bf6b70051145caec51d69c8791c69 100644
+--- a/dlls/d2d1/brush.c
++++ b/dlls/d2d1/brush.c
+@@ -1483,17 +1483,19 @@ BOOL d2d_brush_fill_cb(const struct d2d_brush *brush, struct d2d_device_context
+                 return TRUE;
+             }
+ 
+-            /* Scale for bitmap size and dpi. */
++            /* Scale for bitmap size and dpi: the bitmap's x axis is its
++             * width, and its y axis its height, before the brush transform
++             * rotates or skews them. */
+             b = brush->transform;
+             dpi_scale = bitmap->pixel_size.width;
+             if (context->drawing_state.unitMode == D2D1_UNIT_MODE_DIPS)
+                 dpi_scale *= 96.0f / bitmap->dpi_x;
+             b._11 *= dpi_scale;
+-            b._21 *= dpi_scale;
++            b._12 *= dpi_scale;
+             dpi_scale = bitmap->pixel_size.height;
+             if (context->drawing_state.unitMode == D2D1_UNIT_MODE_DIPS)
+                 dpi_scale *= 96.0f / bitmap->dpi_y;
+-            b._12 *= dpi_scale;
++            b._21 *= dpi_scale;
+             b._22 *= dpi_scale;
+ 
+             /* Invert the matrix. (Because the matrix is applied to the
+diff --git a/dlls/d2d1/tests/d2d1.c b/dlls/d2d1/tests/d2d1.c
+index 81c9eceb5fdf356f2c7afb18fa81b17536ceb6d4..b90df51900a81d4891b180bbd22015dc93511cba 100644
+--- a/dlls/d2d1/tests/d2d1.c
++++ b/dlls/d2d1/tests/d2d1.c
+@@ -3042,6 +3042,78 @@ static void test_bitmap_brush(BOOL d3d11)
+     release_test_context(&ctx);
+ }
+ 
++static void test_bitmap_brush_rotated(BOOL d3d11)
++{
++    D2D1_BITMAP_BRUSH_PROPERTIES bitmap_brush_desc;
++    D2D1_BITMAP_PROPERTIES bitmap_desc;
++    unsigned int i, x, y, mismatches;
++    D2D1_BRUSH_PROPERTIES brush_desc;
++    struct d2d1_test_context ctx;
++    struct resource_readback rb;
++    ID2D1BitmapBrush *brush;
++    DWORD data[8 * 2], colour;
++    ID2D1Bitmap *bitmap;
++    D2D1_COLOR_F color;
++    D2D1_SIZE_U size;
++    D2D1_RECT_F rect;
++    HRESULT hr;
++
++    if (!init_test_context(&ctx, d3d11))
++        return;
++
++    /* An 8 x 2 bitmap, red on the left and blue on the right. */
++    for (i = 0; i < ARRAY_SIZE(data); ++i)
++        data[i] = (i % 8) < 4 ? 0xffff0000 : 0xff0000ff;
++    set_size_u(&size, 8, 2);
++    bitmap_desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
++    bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
++    bitmap_desc.dpiX = bitmap_desc.dpiY = 96.0f;
++    hr = ID2D1RenderTarget_CreateBitmap(ctx.rt, size, data, 8 * sizeof(*data), &bitmap_desc, &bitmap);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    /* Rotated by 90 degrees and scaled by 4, with its origin at (40, 10),
++     * the bitmap covers x 32 to 40 and y 10 to 42: red above y 26, blue
++     * below. */
++    bitmap_brush_desc.extendModeX = D2D1_EXTEND_MODE_CLAMP;
++    bitmap_brush_desc.extendModeY = D2D1_EXTEND_MODE_CLAMP;
++    bitmap_brush_desc.interpolationMode = D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
++    brush_desc.opacity = 1.0f;
++    brush_desc.transform._11 = 0.0f;
++    brush_desc.transform._12 = 4.0f;
++    brush_desc.transform._21 = -4.0f;
++    brush_desc.transform._22 = 0.0f;
++    brush_desc.transform._31 = 40.0f;
++    brush_desc.transform._32 = 10.0f;
++    hr = ID2D1RenderTarget_CreateBitmapBrush(ctx.rt, bitmap, &bitmap_brush_desc, &brush_desc, &brush);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    ID2D1RenderTarget_BeginDraw(ctx.rt);
++    set_color(&color, 1.0f, 1.0f, 1.0f, 1.0f);
++    ID2D1RenderTarget_Clear(ctx.rt, &color);
++    set_rect(&rect, 32.0f, 10.0f, 40.0f, 42.0f);
++    ID2D1RenderTarget_FillRectangle(ctx.rt, &rect, (ID2D1Brush *)brush);
++    hr = ID2D1RenderTarget_EndDraw(ctx.rt, NULL, NULL);
++    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
++
++    get_surface_readback(&ctx, &rb);
++    mismatches = 0;
++    for (y = 10; y < 42; ++y)
++    {
++        for (x = 32; x < 40; ++x)
++        {
++            colour = get_readback_colour(&rb, x, y);
++            if (colour != (y < 26 ? 0xffff0000 : 0xff0000ff))
++                ++mismatches;
++        }
++    }
++    release_resource_readback(&rb);
++    ok(!mismatches, "%u pixels have the wrong colour.\n", mismatches);
++
++    ID2D1BitmapBrush_Release(brush);
++    ID2D1Bitmap_Release(bitmap);
++    release_test_context(&ctx);
++}
++
+ static void test_image_brush(BOOL d3d11)
+ {
+     D2D1_IMAGE_BRUSH_PROPERTIES image_brush_desc;
+@@ -19246,6 +19318,7 @@ START_TEST(d2d1)
+     queue_test(test_state_block);
+     queue_test(test_color_brush);
+     queue_test(test_bitmap_brush);
++    queue_test(test_bitmap_brush_rotated);
+     queue_test(test_image_brush);
+     queue_test(test_linear_brush);
+     queue_test(test_radial_brush);
+-- 
+2.56.1
+

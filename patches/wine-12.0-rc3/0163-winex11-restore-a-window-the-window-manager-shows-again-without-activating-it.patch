@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:00:00 -0500
+Subject: [PATCH] winex11: Restore a window the window manager shows again
+ without activating it.
+
+Unless the window manager has made it the active window.
+
+KWin marks every X window iconic while no output is left -- when the
+screen blanks, or the machine sleeps -- and maps them all back
+afterwards, re-activating only the window that was active. Wine took the
+iconic state for a minimize, and then restored each window as if from the
+taskbar: SetActiveWindow, then WM_SYSCOMMAND SC_RESTORE or SC_MAXIMIZE,
+whose ShowWindow activates and raises the window, and sets the focus to
+it, which activates it again. So a Wine window took the activation from
+whichever window had it and was raised above it, and a maximized
+application covered the other windows after every wake-up.
+
+When the window manager supports _NET_ACTIVE_WINDOW, activate a restored
+window only when it is the active one. Otherwise send the WM_SYSCOMMAND
+as before, and have the ShowWindow it leads to restore the window with
+SWP_NOACTIVATE | SWP_NOZORDER and without setting the focus. A window the
+user restores from the taskbar is still activated: the window manager
+activates it, either before Wine sees the new state or with the
+WM_TAKE_FOCUS that follows.
+---
+ dlls/win32u/message.c        |  6 +++++-
+ dlls/win32u/ntuser_private.h |  1 +
+ dlls/win32u/window.c         | 10 ++++++++--
+ dlls/winex11.drv/window.c    | 30 ++++++++++++++++++++++++++----
+ include/wine/gdi_driver.h    |  4 ++++
+ 5 files changed, 44 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index 6b4185cdd1a420b42a008e723c9a87566fdf4264..53863c675eb640a3d5c92cfaf33e46d888278548 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2246,14 +2246,18 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+         switch (LOWORD(state_cmd))
+         {
+         case SC_RESTORE:
+-            if (HIWORD(state_cmd)) NtUserSetActiveWindow( hwnd );
++            if (HIWORD(state_cmd) == WINE_STATE_ACTIVATE) NtUserSetActiveWindow( hwnd );
+ 
+             /* make the win32 window restore to the current host window config */
+             set_window_normal_placement( hwnd, window_rect );
+ 
+             /* fallthrough */
+         default:
++            /* The application still gets the WM_SYSCOMMAND; the ShowWindow it
++             * leads to leaves the activation and the Z order alone. */
++            if (HIWORD(state_cmd) == WINE_STATE_NOACTIVATE) win_set_flags( hwnd, WIN_RESTORE_NOACTIVATE, 0 );
+             send_message( hwnd, WM_SYSCOMMAND, LOWORD(state_cmd), 0 );
++            if (HIWORD(state_cmd) == WINE_STATE_NOACTIVATE) win_set_flags( hwnd, 0, WIN_RESTORE_NOACTIVATE );
+             break;
+         case 0:
+             if (!swp_flags) break;
+diff --git a/dlls/win32u/ntuser_private.h b/dlls/win32u/ntuser_private.h
+index 337a0aefb6ac2a1d6ff2ef66f8867df60e55e479..c5935d4c98e3b6b35d768d20f17d024f106ebaa5 100644
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -82,6 +82,7 @@ typedef struct tagWND
+ #define WIN_NEEDS_SHOW_OWNEDPOPUP 0x0020 /* WM_SHOWWINDOW:SC_SHOW must be sent in the next ShowOwnedPopup call */
+ #define WIN_CHILDREN_MOVED        0x0040 /* children may have moved, ignore stored positions */
+ #define WIN_HAS_IME_WIN           0x0080 /* the window has been registered with imm32 */
++#define WIN_RESTORE_NOACTIVATE    0x0100 /* the host restores it: don't activate or raise it */
+ 
+ #define WND_OTHER_PROCESS ((WND *)1)  /* returned by get_win_ptr on unknown window handles */
+ #define WND_DESKTOP       ((WND *)2)  /* returned by get_win_ptr on the desktop window */
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index b6c1f53637aff0ca1a70ce4507a07d296b99762b..4d4e7b8b5e6d5e1c86e4bf8a35a30412bbd2baf7 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -5168,6 +5168,11 @@ static BOOL show_window( HWND hwnd, INT cmd )
+         goto done;
+     }
+ 
++    /* the host window manager is showing a minimized window again, see
++     * WINE_STATE_NOACTIVATE: restore it where it is in the Z order */
++    if ((cmd == SW_RESTORE || cmd == SW_SHOWMAXIMIZED) && (win_get_flags( hwnd ) & WIN_RESTORE_NOACTIVATE))
++        swp |= SWP_NOACTIVATE | SWP_NOZORDER;
++
+     if ((show_flag != was_visible || cmd == SW_SHOWNA) && cmd != SW_SHOWMAXIMIZED && !(swp & SWP_STATECHANGED))
+     {
+         send_message( hwnd, WM_SHOWWINDOW, show_flag, 0 );
+@@ -5254,8 +5259,9 @@ static BOOL show_window( HWND hwnd, INT cmd )
+     }
+     else release_win_ptr( win );
+ 
+-    /* if previous state was minimized Windows sets focus to the window */
+-    if (style & WS_MINIMIZE)
++    /* if previous state was minimized Windows sets focus to the window,
++     * which activates it -- unless it is the host restoring it */
++    if ((style & WS_MINIMIZE) && !(win_get_flags( hwnd ) & WIN_RESTORE_NOACTIVATE))
+     {
+         NtUserSetFocus( hwnd );
+         /* Send a WM_ACTIVATE message for a top level window, even if the window is already active */
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 2e6e2400dac0642e93564aee648bc5bc2ca7c374..835c32213584201da5fe5cc0505a41d6efc2513a 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1766,6 +1766,27 @@ static void window_set_managed( struct x11drv_win_data *data, BOOL new_managed )
+ }
+ 
+ 
++/* The window manager has shown a minimized window again. Activate it only
++ * if the window manager made it the active window.
++ *
++ * Restoring a window from the taskbar, the window manager activates it as
++ * well. But KWin also marks every window iconic while no output is left --
++ * the screen blanked, or the machine asleep -- and maps them all back
++ * afterwards, activating only the one that was active. Activating each
++ * window as it is restored raised every Wine window, in turn, above the
++ * window that was active, so a maximized one covered everything after each
++ * wake-up. Without _NET_ACTIVE_WINDOW there is no telling, and the old rule
++ * stays. */
++static UINT window_restore_activation( struct x11drv_win_data *data, UINT old_style )
++{
++    struct x11drv_thread_data *thread_data = x11drv_thread_data();
++
++    if (!is_net_supported( x11drv_atom(_NET_ACTIVE_WINDOW) ))
++        return (old_style & WS_VISIBLE) ? WINE_STATE_ACTIVATE : 0;
++    if (thread_data->current_state.net_active_window == data->whole_window) return WINE_STATE_ACTIVATE;
++    return WINE_STATE_NOACTIVATE;
++}
++
+ static UINT window_update_client_state( struct x11drv_win_data *data )
+ {
+     UINT old_style = NtUserGetWindowLongW( data->hwnd, GWL_STYLE ), new_style;
+@@ -1785,18 +1806,19 @@ static UINT window_update_client_state( struct x11drv_win_data *data )
+ 
+     if ((old_style & WS_MINIMIZE) && !(new_style & WS_MINIMIZE))
+     {
++        UINT activate = window_restore_activation( data, old_style );
++
+         if ((old_style & WS_CAPTION) == WS_CAPTION && (new_style & WS_MAXIMIZE))
+         {
+             if ((old_style & WS_MAXIMIZEBOX) && !(old_style & WS_DISABLED))
+             {
+-                TRACE( "restoring to max %p/%lx\n", data->hwnd, data->whole_window );
+-                return SC_MAXIMIZE;
++                TRACE( "restoring to max %p/%lx, activate %u\n", data->hwnd, data->whole_window, activate );
++                return MAKELONG(SC_MAXIMIZE, activate);
+             }
+         }
+         else if (old_style & (WS_MINIMIZE | WS_MAXIMIZE))
+         {
+-            BOOL activate = (old_style & (WS_MINIMIZE | WS_VISIBLE)) == (WS_MINIMIZE | WS_VISIBLE);
+-            TRACE( "restoring win %p/%lx\n", data->hwnd, data->whole_window );
++            TRACE( "restoring win %p/%lx, activate %u\n", data->hwnd, data->whole_window, activate );
+             return MAKELONG(SC_RESTORE, activate);
+         }
+     }
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index 8fdccd3bb924a6f3c7669c14ef558d07d3516fd7..16114a9c49f71af40ca94a5c4a79ed29c1c7eda0 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -371,6 +371,10 @@ struct gdi_device_manager
+ #define WINE_SWP_FULLSCREEN 0x80000000
+ #define WINE_SWP_RESIZABLE  0x40000000
+ 
++/* HIWORD of the state command GetWindowStateUpdates returns */
++#define WINE_STATE_ACTIVATE   1 /* activate the window, then apply the command */
++#define WINE_STATE_NOACTIVATE 2 /* apply it without activating or raising the window */
++
+ struct vulkan_driver_funcs;
+ struct opengl_driver_funcs;
+ 

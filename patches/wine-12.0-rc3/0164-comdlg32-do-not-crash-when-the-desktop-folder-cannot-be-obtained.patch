@@ -1,0 +1,160 @@
+From 5de97b38acc3880d5c1fa0f604749aee05e91a29 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:47:05 -0500
+Subject: [PATCH] comdlg32: Do not crash when the desktop folder cannot be
+ obtained.
+
+The item dialog constructor takes the desktop folder for its default
+folder and released it without checking that it got one. In a prefix
+whose profile folders were never created (an AppImage ships an empty
+drive_c/users, and no wineboot runs), SHGetDesktopFolder fails and
+CoCreateInstance(CLSID_FileOpenDialog) crashes in IShellFolder_Release
+on a NULL pointer, taking the application with it.
+
+Leave the default folder unset instead, which the dialog already copes
+with: it is what SetDefaultFolder(NULL) leaves behind.
+---
+ dlls/comdlg32/itemdlg.c         | 10 ++--
+ dlls/comdlg32/tests/Makefile.in |  2 +-
+ dlls/comdlg32/tests/itemdlg.c   | 84 +++++++++++++++++++++++++++++++++
+ 3 files changed, 92 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
+index 5901accacd10bd5c7e413b865fb4fd6b6ff5f4a0..7da40707f05d6e0d527d2f1a60d80b4fb817ec55 100644
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -5948,9 +5948,13 @@ static HRESULT FileDialog_constructor(IUnknown *pUnkOuter, REFIID riid, void **p
+ 
+     /* FIXME: The default folder setting should be restored for the
+      * application if it was previously set. */
+-    SHGetDesktopFolder(&psf);
+-    SHGetItemFromObject((IUnknown*)psf, &IID_IShellItem, (void**)&fdimpl->psi_defaultfolder);
+-    IShellFolder_Release(psf);
++    if (SUCCEEDED(SHGetDesktopFolder(&psf)))
++    {
++        SHGetItemFromObject((IUnknown*)psf, &IID_IShellItem, (void**)&fdimpl->psi_defaultfolder);
++        IShellFolder_Release(psf);
++    }
++    else
++        WARN("Failed to get the desktop folder.\n");
+ 
+     hr = init_custom_controls(fdimpl);
+     if(FAILED(hr))
+diff --git a/dlls/comdlg32/tests/Makefile.in b/dlls/comdlg32/tests/Makefile.in
+index db389d4f637195ec49bb3fa5ead966e62bd09a88..99c4b9cb69cfb457c6bf6ccc8c0a5524df07ffee 100644
+--- a/dlls/comdlg32/tests/Makefile.in
++++ b/dlls/comdlg32/tests/Makefile.in
+@@ -1,5 +1,5 @@
+ TESTDLL   = comdlg32.dll
+-IMPORTS   = uuid shell32 ole32 comdlg32 winspool user32 gdi32
++IMPORTS   = uuid shell32 ole32 comdlg32 winspool user32 gdi32 advapi32
+ EXTRADLLFLAGS = -Wl,--subsystem,console:5.2
+ 
+ SOURCES = \
+diff --git a/dlls/comdlg32/tests/itemdlg.c b/dlls/comdlg32/tests/itemdlg.c
+index 6b536fb59d3829418b6e93a4c630b7669fa0922b..70a89960b19450f3cafede889dd3f1317dbb0085 100644
+--- a/dlls/comdlg32/tests/itemdlg.c
++++ b/dlls/comdlg32/tests/itemdlg.c
+@@ -2919,11 +2919,94 @@ static void test_control_events_selection(void)
+     IFileDialogEvents_Release(pEvents);
+ }
+ 
++static void test_missing_desktop_child(void)
++{
++    IFileDialog *pfd;
++    HRESULT hr;
++
++    hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
++                          &IID_IFileDialog, (void **)&pfd);
++    ok(hr == S_OK, "Failed to create the open dialog, hr %#lx.\n", hr);
++    if (SUCCEEDED(hr)) IFileDialog_Release(pfd);
++
++    hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER,
++                          &IID_IFileDialog, (void **)&pfd);
++    ok(hr == S_OK, "Failed to create the save dialog, hr %#lx.\n", hr);
++    if (SUCCEEDED(hr)) IFileDialog_Release(pfd);
++}
++
++/* The dialogs must still be created when the user's Desktop folder cannot be
++ * found or made, as in a prefix whose profile folders were never created.
++ * The child sees a Desktop redirected to a path beneath a regular file. */
++static void test_missing_desktop(void)
++{
++    static const WCHAR user_shell_folders[] =
++        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
++    WCHAR tmpdir[MAX_PATH], tmpfile[MAX_PATH], desktop[MAX_PATH + 16], cmdline[MAX_PATH * 2];
++    BYTE saved[MAX_PATH * sizeof(WCHAR)];
++    DWORD saved_type, saved_size = sizeof(saved);
++    STARTUPINFOW si = { sizeof(si) };
++    PROCESS_INFORMATION pi;
++    char **argv;
++    HKEY key;
++    LONG ret;
++    BOOL res;
++
++    winetest_get_mainargs(&argv);
++
++    if (RegOpenKeyExW(HKEY_CURRENT_USER, user_shell_folders, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key))
++    {
++        skip("Cannot open the user shell folders key.\n");
++        return;
++    }
++    if (RegQueryValueExW(key, L"Desktop", NULL, &saved_type, saved, &saved_size))
++    {
++        skip("Cannot read the Desktop folder value.\n");
++        RegCloseKey(key);
++        return;
++    }
++
++    GetTempPathW(ARRAY_SIZE(tmpdir), tmpdir);
++    GetTempFileNameW(tmpdir, L"dsk", 0, tmpfile);
++    swprintf(desktop, ARRAY_SIZE(desktop), L"%s\\Desktop", tmpfile);
++
++    ret = RegSetValueExW(key, L"Desktop", 0, REG_SZ, (const BYTE *)desktop,
++                         (wcslen(desktop) + 1) * sizeof(WCHAR));
++    ok(!ret, "Failed to set the Desktop folder value, error %ld.\n", ret);
++    if (!ret)
++    {
++        swprintf(cmdline, ARRAY_SIZE(cmdline), L"\"%hs\" itemdlg missing_desktop", argv[0]);
++        res = CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
++        ok(res, "Failed to start the child process, error %lu.\n", GetLastError());
++        if (res)
++        {
++            wait_child_process(&pi);
++            CloseHandle(pi.hProcess);
++            CloseHandle(pi.hThread);
++        }
++    }
++
++    ret = RegSetValueExW(key, L"Desktop", 0, saved_type, saved, saved_size);
++    ok(!ret, "Failed to restore the Desktop folder value, error %ld.\n", ret);
++    RegCloseKey(key);
++    DeleteFileW(tmpfile);
++}
++
+ START_TEST(itemdlg)
+ {
++    char **argv;
++
+     OleInitialize(NULL);
+     init_function_pointers();
+ 
++    if (winetest_get_mainargs(&argv) >= 3)
++    {
++        if (!strcmp(argv[2], "missing_desktop"))
++            test_missing_desktop_child();
++        OleUninitialize();
++        return;
++    }
++
+     if(test_instantiation())
+     {
+         DWORD result_tmpdir;
+@@ -2946,6 +3029,7 @@ START_TEST(itemdlg)
+         test_customize_remove_from_empty_combobox();
+         test_double_show();
+         test_control_events_selection();
++        test_missing_desktop();
+     }
+     else
+         skip("Skipping all Item Dialog tests.\n");

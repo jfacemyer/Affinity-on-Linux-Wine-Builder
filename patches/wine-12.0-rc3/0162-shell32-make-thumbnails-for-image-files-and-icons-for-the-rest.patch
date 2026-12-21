@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 08:40:00 -0500
+Subject: [PATCH] shell32: Make thumbnails for image files, and icons for the rest.
+
+IShellItemImageFactory::GetImage was a stub that returned S_OK with a
+1x1 black bitmap. Affinity asks it for the Welcome screen's thumbnails
+of recent documents that are not Affinity files, and scaled that pixel
+into a black tile.
+
+Decode the file with WIC and scale it to fit the requested size, keeping
+its aspect ratio and alpha, as a top-down 32-bit premultiplied DIB. Only
+scale up with SIIGBF_SCALEUP, and crop to the middle square with
+SIIGBF_CROPTOSQUARE. When the file cannot be decoded (SVG, PDF and other
+formats WIC has no codec for), or with SIIGBF_ICONONLY, draw the item's
+icon from the system image list instead, as Windows does; with
+SIIGBF_THUMBNAILONLY, fail. There is no thumbnail cache, so
+SIIGBF_MEMORYONLY and SIIGBF_INCACHEONLY return E_PENDING.
+---
+ dlls/shell32/Makefile.in |   2 +-
+ dlls/shell32/shellitem.c | 176 ++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 164 insertions(+), 14 deletions(-)
+
+diff --git a/dlls/shell32/Makefile.in b/dlls/shell32/Makefile.in
+index 84615e29e3e1443092201474dc63033c0e16a4b3..0fdc96471f12f284c43a13608f9f78f38445ce24 100644
+--- a/dlls/shell32/Makefile.in
++++ b/dlls/shell32/Makefile.in
+@@ -2,7 +2,7 @@ EXTRADEFS = -D_SHELL32_
+ MODULE    = shell32.dll
+ IMPORTLIB = shell32
+ IMPORTS   = uuid shlwapi user32 gdi32 advapi32
+-DELAYIMPORTS = ole32 oleaut32 shdocvw version comctl32 comdlg32 gdiplus
++DELAYIMPORTS = ole32 oleaut32 shdocvw version comctl32 comdlg32 gdiplus windowscodecs
+ 
+ VER_PRODUCTVERSION  = 6,0,2900,6242
+ VER_OLESELFREGISTER = 1
+diff --git a/dlls/shell32/shellitem.c b/dlls/shell32/shellitem.c
+index 93a60d63bd1c4b0a91559a49864a0f261612b994..3cee53f2ab16e4c396f6c48423627069beaec890 100644
+--- a/dlls/shell32/shellitem.c
++++ b/dlls/shell32/shellitem.c
+@@ -29,6 +29,8 @@
+ #include "pidl.h"
+ #include "shell32_main.h"
+ #include "debughlp.h"
++#include "commoncontrols.h"
++#include "wincodec.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(shell);
+ 
+@@ -563,32 +565,180 @@ static ULONG WINAPI ShellItem_IShellItemImageFactory_Release(IShellItemImageFact
+     return IShellItem2_Release(&This->IShellItem2_iface);
+ }
+ 
+-static HRESULT WINAPI ShellItem_IShellItemImageFactory_GetImage(IShellItemImageFactory *iface,
+-    SIZE size, SIIGBF flags, HBITMAP *phbm)
++static HBITMAP create_dib(LONG width, LONG height, void **bits)
+ {
+-    struct shell_item *This = impl_from_IShellItemImageFactory(iface);
+-    static const BITMAPINFOHEADER dummy_bmi_header = {
+-        .biSize = sizeof(dummy_bmi_header),
+-        .biWidth = 1,
+-        .biHeight = 1,
++    BITMAPINFOHEADER bmih = {
++        .biSize = sizeof(bmih),
++        .biWidth = width,
++        .biHeight = -height,
+         .biPlanes = 1,
+         .biBitCount = 32,
+         .biCompression = BI_RGB
+     };
+-    static int once;
+ 
+-    if (!once++)
+-        FIXME("%p ({%lu, %lu} %d %p): stub\n", This, size.cx, size.cy, flags, phbm);
++    return CreateDIBSection(NULL, (const BITMAPINFO *)&bmih, DIB_RGB_COLORS, bits, NULL, 0);
++}
++
++/* Decodes an image file with WIC, scaled to fit the requested size. */
++static HRESULT get_thumbnail(const WCHAR *path, SIZE size, SIIGBF flags, HBITMAP *phbm)
++{
++    IWICImagingFactory *factory = NULL;
++    IWICBitmapDecoder *decoder = NULL;
++    IWICBitmapFrameDecode *frame = NULL;
++    IWICBitmapClipper *clipper = NULL;
++    IWICBitmapScaler *scaler = NULL;
++    IWICBitmapSource *source, *converted = NULL;
++    UINT width, height, out_width, out_height;
++    BOOL uninit = FALSE;
++    double scale;
++    HBITMAP hbm;
++    void *bits;
++    HRESULT hr;
+ 
+-    if (!(*phbm = CreateDIBSection(NULL, (const BITMAPINFO *)&dummy_bmi_header,
+-                                   DIB_RGB_COLORS, NULL, NULL, 0)))
++    hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
++                          &IID_IWICImagingFactory, (void **)&factory);
++    if (hr == CO_E_NOTINITIALIZED)
+     {
+-        return E_OUTOFMEMORY;
++        if (FAILED(hr = CoInitializeEx(NULL, COINIT_MULTITHREADED))) return hr;
++        uninit = TRUE;
++        hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
++                              &IID_IWICImagingFactory, (void **)&factory);
++    }
++    if (FAILED(hr)) goto done;
++
++    if (FAILED(hr = IWICImagingFactory_CreateDecoderFromFilename(factory, path, NULL, GENERIC_READ,
++                                                                 WICDecodeMetadataCacheOnDemand, &decoder)))
++        goto done;
++    if (FAILED(hr = IWICBitmapDecoder_GetFrame(decoder, 0, &frame))) goto done;
++    source = (IWICBitmapSource *)frame;
++    if (FAILED(hr = IWICBitmapSource_GetSize(source, &width, &height))) goto done;
++    if (!width || !height)
++    {
++        hr = E_FAIL;
++        goto done;
++    }
++
++    if (flags & SIIGBF_CROPTOSQUARE && width != height)
++    {
++        WICRect rect;
++
++        rect.Width = rect.Height = min(width, height);
++        rect.X = (width - rect.Width) / 2;
++        rect.Y = (height - rect.Height) / 2;
++        if (FAILED(hr = IWICImagingFactory_CreateBitmapClipper(factory, &clipper))) goto done;
++        if (FAILED(hr = IWICBitmapClipper_Initialize(clipper, source, &rect))) goto done;
++        source = (IWICBitmapSource *)clipper;
++        width = height = rect.Width;
++    }
++
++    scale = min((double)size.cx / width, (double)size.cy / height);
++    if (scale > 1.0 && !(flags & SIIGBF_SCALEUP)) scale = 1.0;
++    out_width = max(1, (UINT)(width * scale + 0.5));
++    out_height = max(1, (UINT)(height * scale + 0.5));
++
++    if (out_width != width || out_height != height)
++    {
++        if (FAILED(hr = IWICImagingFactory_CreateBitmapScaler(factory, &scaler))) goto done;
++        if (FAILED(hr = IWICBitmapScaler_Initialize(scaler, source, out_width, out_height,
++                                                    WICBitmapInterpolationModeFant)))
++            goto done;
++        source = (IWICBitmapSource *)scaler;
++    }
++
++    if (FAILED(hr = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, source, &converted))) goto done;
++
++    if (!(hbm = create_dib(out_width, out_height, &bits)))
++    {
++        hr = E_OUTOFMEMORY;
++        goto done;
+     }
++    if (FAILED(hr = IWICBitmapSource_CopyPixels(converted, NULL, out_width * 4,
++                                                out_width * out_height * 4, bits)))
++    {
++        DeleteObject(hbm);
++        goto done;
++    }
++    *phbm = hbm;
++
++done:
++    if (converted) IWICBitmapSource_Release(converted);
++    if (scaler) IWICBitmapScaler_Release(scaler);
++    if (clipper) IWICBitmapClipper_Release(clipper);
++    if (frame) IWICBitmapFrameDecode_Release(frame);
++    if (decoder) IWICBitmapDecoder_Release(decoder);
++    if (factory) IWICImagingFactory_Release(factory);
++    if (uninit) CoUninitialize();
++    return hr;
++}
++
++/* Draws the item's icon, from the largest system image list it fits. */
++static HRESULT get_icon(LPCITEMIDLIST pidl, SIZE size, HBITMAP *phbm)
++{
++    SHFILEINFOW info;
++    IImageList *list;
++    HICON icon;
++    HBITMAP hbm, old;
++    HDC hdc;
++    void *bits;
++    int kind, side;
++    HRESULT hr;
++
++    if (!SHGetFileInfoW((const WCHAR *)pidl, 0, &info, sizeof(info), SHGFI_PIDL | SHGFI_SYSICONINDEX))
++        return E_FAIL;
+ 
++    side = min(size.cx, size.cy);
++    if (side > 48) kind = SHIL_JUMBO;
++    else if (side > 32) kind = SHIL_EXTRALARGE;
++    else if (side > 16) kind = SHIL_LARGE;
++    else kind = SHIL_SMALL;
++
++    if (FAILED(hr = SHGetImageList(kind, &IID_IImageList, (void **)&list))) return hr;
++    hr = IImageList_GetIcon(list, info.iIcon, ILD_TRANSPARENT, &icon);
++    IImageList_Release(list);
++    if (FAILED(hr)) return hr;
++
++    if (!(hbm = create_dib(side, side, &bits)))
++    {
++        DestroyIcon(icon);
++        return E_OUTOFMEMORY;
++    }
++    hdc = CreateCompatibleDC(NULL);
++    old = SelectObject(hdc, hbm);
++    DrawIconEx(hdc, 0, 0, icon, side, side, 0, NULL, DI_NORMAL);
++    SelectObject(hdc, old);
++    DeleteDC(hdc);
++    DestroyIcon(icon);
++
++    *phbm = hbm;
+     return S_OK;
+ }
+ 
++static HRESULT WINAPI ShellItem_IShellItemImageFactory_GetImage(IShellItemImageFactory *iface,
++    SIZE size, SIIGBF flags, HBITMAP *phbm)
++{
++    struct shell_item *This = impl_from_IShellItemImageFactory(iface);
++    WCHAR path[MAX_PATH];
++    HRESULT hr = E_FAIL;
++
++    TRACE("%p ({%ld, %ld} %#x %p)\n", This, size.cx, size.cy, flags, phbm);
++
++    if (!phbm) return E_INVALIDARG;
++    *phbm = NULL;
++    if (size.cx <= 0 || size.cy <= 0) return E_INVALIDARG;
++
++    /* There is no thumbnail cache: nothing is ever in it. */
++    if (flags & (SIIGBF_MEMORYONLY | SIIGBF_INCACHEONLY)) return E_PENDING;
++
++    if (!(flags & SIIGBF_ICONONLY) && SHGetPathFromIDListW(This->pidl, path))
++    {
++        hr = get_thumbnail(path, size, flags, phbm);
++        if (FAILED(hr)) TRACE("no thumbnail for %s, %#lx\n", debugstr_w(path), hr);
++    }
++    if (SUCCEEDED(hr) || flags & SIIGBF_THUMBNAILONLY) return hr;
++
++    return get_icon(This->pidl, size, phbm);
++}
++
+ static const IShellItemImageFactoryVtbl ShellItem_IShellItemImageFactory_Vtbl = {
+     ShellItem_IShellItemImageFactory_QueryInterface,
+     ShellItem_IShellItemImageFactory_AddRef,
+-- 
+2.47.0

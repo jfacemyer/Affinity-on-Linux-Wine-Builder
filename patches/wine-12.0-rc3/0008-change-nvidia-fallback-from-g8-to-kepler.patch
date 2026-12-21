@@ -1,0 +1,27 @@
+
+Change NVIDIA fallback driver from GEFORCE8 to KEPLER in guess_display_driver
+
+When an unknown NVIDIA GPU is encountered in the Vulkan adapter path,
+guess_display_driver() returns DRIVER_NVIDIA_GEFORCE8 as the fallback.
+This driver has an incomplete fixed-function state table (only covers G8x
+generation features), causing validate_state_table() errors for modern
+D3D render states.
+
+Changing the fallback to DRIVER_NVIDIA_KEPLER provides a state table that
+supports all modern D3D feature levels, preventing these validation errors
+for any unrecognized NVIDIA GPU.
+
+diff -uNarp a/dlls/wined3d/adapter_vk.c b/dlls/wined3d/adapter_vk.c
+diff --git a/dlls/wined3d/adapter_vk.c b/dlls/wined3d/adapter_vk.c
+index cbcadac4eea846e47d5c4a6e330e151dc2623b52..41bc1239ca483347d56042a492494de016438ff8 100644
+--- a/dlls/wined3d/adapter_vk.c
++++ b/dlls/wined3d/adapter_vk.c
+@@ -2156,7 +2156,7 @@ static enum wined3d_display_driver guess_display_driver(enum wined3d_pci_vendor
+     {
+         case HW_VENDOR_AMD:    return DRIVER_AMD_RX;
+         case HW_VENDOR_INTEL:  return DRIVER_INTEL_HD4000;
+-        case HW_VENDOR_NVIDIA: return DRIVER_NVIDIA_GEFORCE8;
++        case HW_VENDOR_NVIDIA: return DRIVER_NVIDIA_KEPLER;
+         default:               return DRIVER_WINE;
+     }
+ }

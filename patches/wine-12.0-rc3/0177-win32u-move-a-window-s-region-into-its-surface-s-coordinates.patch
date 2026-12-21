@@ -1,0 +1,44 @@
+From dddc6c05152a8d0448736cc552231725645a3422 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 06:06:29 -0500
+Subject: [PATCH] win32u: Move a window's region into its surface's
+ coordinates.
+
+The window region is relative to the window rect, but update_surface_region()
+used it as the surface shape, which is relative to the visible rect. The two
+were the same for every shaped window until a maximized window's visible rect
+was clipped to its monitor (0174): its region then landed one frame width right
+and down. WPF sets a maximized window's region to the monitor's work area, so
+Affinity lost its left and top 5 pixels to the desktop behind it, which looked
+like its content shifted right, on either monitor.
+
+Mirror the region in window coordinates, move it by the window rect's offset
+from the visible rect, then clip it to the surface.
+---
+ dlls/win32u/window.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 71e65547d2f1b33a3303328b0c44d71d088fd201..97045e5bf3ade3890b309c34a71f32a1aa616911 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2168,9 +2168,15 @@ static void update_surface_region( HWND hwnd )
+     if (get_window_region( hwnd, FALSE, &shape, &visible )) goto done;
+     if (shape)
+     {
++        /* The window region is relative to the window rect and the surface to the visible
++         * rect. A shaped window gets no window manager frame, but a maximized one has its
++         * frame kept off its monitor (clip_maximized_visible_rect), so move the region by
++         * the difference. */
++        if (win->dwExStyle & WS_EX_LAYOUTRTL) NtUserMirrorRgn( hwnd, shape );
++        NtGdiOffsetRgn( shape, win->rects.window.left - win->rects.visible.left,
++                        win->rects.window.top - win->rects.visible.top );
+         region = NtGdiCreateRectRgn( 0, 0, visible.right - visible.left, visible.bottom - visible.top );
+         NtGdiCombineRgn( shape, shape, region, RGN_AND );
+-        if (win->dwExStyle & WS_EX_LAYOUTRTL) NtUserMirrorRgn( hwnd, shape );
+         NtGdiDeleteObjectApp( region );
+     }
+ 
+-- 
+2.56.1
+

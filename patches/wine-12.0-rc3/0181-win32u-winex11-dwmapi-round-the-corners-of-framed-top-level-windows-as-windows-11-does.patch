@@ -1,0 +1,201 @@
+From 129f987e4feab8264a2ce1d44d1b5e98af665e1c Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 08:06:25 -0500
+Subject: [PATCH 181/181] win32u, winex11, dwmapi: Round the corners of framed
+ top-level windows as Windows 11 does.
+
+Windows 11 rounds the corners of top-level windows with a sizing frame or a
+caption (8 px at 96 dpi, 4 px for DWMWCP_ROUNDSMALL), and applications draw
+their borders to match. Without it, Affinity's Settings window, a WPF
+WindowChrome window with a glass frame and no region, showed square corners
+of its background behind the curve of its border.
+
+Windows Wine draws whole get the rounded shape: not maximized or minimized,
+not layered, no window region of the application's own (WPF sets one on
+windows without glass, and Windows does not round those either), and no
+window manager frame. DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE)
+is honored. A window drawn directly, its client area a client surface, has
+no window surface to carry the shape, so it is set through the driver's
+window region, which winex11 now applies to such windows instead of
+skipping it under client-side graphics.
+---
+ dlls/dwmapi/dwmapi_main.c    | 16 +++++++
+ dlls/win32u/ntuser_private.h |  3 ++
+ dlls/win32u/window.c         | 90 ++++++++++++++++++++++++++++++++++++
+ dlls/winex11.drv/window.c    |  4 +-
+ 4 files changed, 112 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
+index 49e05cd207e7019e5b9d9d9d21cb345c9b0ffdd8..00a60e55a3eb3035fa3950167480f8b5efad05eb 100644
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -102,6 +102,22 @@ HRESULT WINAPI DwmSetWindowAttribute(HWND hwnd, DWORD attributenum, LPCVOID attr
+ {
+     static BOOL once;
+ 
++    if (attributenum == DWMWA_WINDOW_CORNER_PREFERENCE)
++    {
++        DWORD pref;
++
++        TRACE("(%p, corner preference, %p, %lu)\n", hwnd, attribute, size);
++        if (!attribute || size != sizeof(DWORD)) return E_INVALIDARG;
++        if (!IsWindow(hwnd)) return E_HANDLE;
++        pref = *(const DWORD *)attribute;
++        if (pref > 3) return E_INVALIDARG;
++        /* win32u rounds the window's corners from this (get_corner_region) */
++        SetPropW(hwnd, L"__wine_dwm_corner", ULongToHandle(pref + 1));
++        SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
++                     SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
++        return S_OK;
++    }
++
+     if (!once++) FIXME("(%p, %lx, %p, %lx) stub\n", hwnd, attributenum, attribute, size);
+ 
+     return S_OK;
+diff --git a/dlls/win32u/ntuser_private.h b/dlls/win32u/ntuser_private.h
+index c5935d4c98e3b6b35d768d20f17d024f106ebaa5..d32bb4013c7018148a45e869ff0f69fce97f0267 100644
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -72,6 +72,9 @@ typedef struct tagWND
+     int                swap_interval; /* OpenGL surface swap interval */
+     int                pixel_format;  /* Pixel format set by the graphics driver */
+     int                clip_clients;  /* Has client surfaces that needs to be clipped out */
++    UINT               corner_radius; /* rounded corners applied without a surface (update_corner_shape) */
++    int                corner_width;
++    int                corner_height;
+ } WND;
+ 
+ /* WND flags values */
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 59eb4604f302f8a7efc6ba188fa49c9827fc3510..e81816221031bb7dd2a1026e75e965cedc8df210 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2144,6 +2144,94 @@ static NTSTATUS get_window_region( HWND hwnd, BOOL surface, HRGN *region, RECT *
+     return status;
+ }
+ 
++/* DwmSetWindowAttribute( DWMWA_WINDOW_CORNER_PREFERENCE ) stores its value + 1 here. */
++static const WCHAR dwm_corner_propW[] =
++    {'_','_','w','i','n','e','_','d','w','m','_','c','o','r','n','e','r',0};
++
++/***********************************************************************
++ *           get_corner_region
++ *
++ * Windows 11 rounds the corners of top-level windows that have a frame, and
++ * applications draw their own borders to match: without it they show square
++ * corners of background behind the curve. Do the same for windows we draw
++ * whole (no window manager frame), unless the application has a region of
++ * its own, is layered, or asked for square corners. The result is relative
++ * to the visible rect.
++ */
++static HRGN get_corner_region( HWND hwnd, WND *win, UINT *used )
++{
++    enum { DEFAULT, DONOTROUND, ROUND, ROUNDSMALL } pref;
++    int width = win->rects.visible.right - win->rects.visible.left;
++    int height = win->rects.visible.bottom - win->rects.visible.top;
++    UINT radius;
++
++    if (win->dwStyle & (WS_CHILD | WS_MAXIMIZE | WS_MINIMIZE)) return 0;
++    if (win->dwExStyle & WS_EX_LAYERED) return 0;
++    if (!EqualRect( &win->rects.visible, &win->rects.window )) return 0;   /* framed by the WM */
++
++    pref = (UINT_PTR)NtUserGetProp( hwnd, dwm_corner_propW );
++    pref = pref ? pref - 1 : DEFAULT;
++    if (pref == DONOTROUND) return 0;
++    if (pref == DEFAULT && !(win->dwStyle & WS_THICKFRAME) &&
++        (win->dwStyle & WS_CAPTION) != WS_CAPTION) return 0;
++
++    radius = muldiv( pref == ROUNDSMALL ? 4 : 8, get_dpi_for_window( hwnd ), USER_DEFAULT_SCREEN_DPI );
++    if (width < 4 * radius || height < 4 * radius) return 0;
++    if (used) *used = radius;
++    return NtGdiCreateRoundRectRgn( 0, 0, width + 1, height + 1, 2 * radius, 2 * radius );
++}
++
++/***********************************************************************
++ *           update_corner_shape
++ *
++ * The rounded corners of a window without a surface: one drawn directly,
++ * whose client area is a client surface (a WPF window rendered with
++ * Direct3D). update_surface_region shapes the others. Only redone when the
++ * radius or the size changes; a region of the application's own is left
++ * to it.
++ */
++static void update_corner_shape( HWND hwnd )
++{
++    WND *win = get_win_ptr( hwnd );
++    HRGN shape = 0;
++    UINT radius = 0;
++    int width, height;
++    RECT dummy;
++
++    if (!win || win == WND_OTHER_PROCESS || win == WND_DESKTOP) return;
++    if (win->surface)
++    {
++        win->corner_radius = ~0u;   /* shaped by update_surface_region */
++        release_win_ptr( win );
++        return;
++    }
++    width = win->rects.visible.right - win->rects.visible.left;
++    height = win->rects.visible.bottom - win->rects.visible.top;
++    if (get_window_region( hwnd, FALSE, &shape, &dummy ) || shape)
++    {
++        TRACE( "%p has a region of its own (%p), left to it\n", hwnd, shape );
++        if (shape) NtGdiDeleteObjectApp( shape );
++        win->corner_radius = ~0u;   /* the application's own region, or unknown */
++        release_win_ptr( win );
++        return;
++    }
++    shape = get_corner_region( hwnd, win, &radius );
++    if (radius == win->corner_radius && (!radius || (width == win->corner_width && height == win->corner_height)))
++    {
++        if (shape) NtGdiDeleteObjectApp( shape );
++        release_win_ptr( win );
++        return;
++    }
++    win->corner_radius = radius;
++    win->corner_width = width;
++    win->corner_height = height;
++    release_win_ptr( win );
++
++    TRACE( "%p radius %u size %dx%d\n", hwnd, radius, width, height );
++    user_driver->pSetWindowRgn( hwnd, shape, FALSE );
++    if (shape) NtGdiDeleteObjectApp( shape );
++}
++
+ /***********************************************************************
+  *           update_surface_region
+  */
+@@ -2179,6 +2267,7 @@ static void update_surface_region( HWND hwnd )
+         NtGdiCombineRgn( shape, shape, region, RGN_AND );
+         NtGdiDeleteObjectApp( region );
+     }
++    else shape = get_corner_region( hwnd, win, NULL );
+ 
+     /* Clip before setting the shape: a changed shape flushes the whole surface,
+      * and a new surface is white until painted, so without its clip that flush
+@@ -2511,6 +2600,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
+     if (ret)
+     {
+         update_surface_region( surface_win );
++        if (!is_child) update_corner_shape( hwnd );
+         if (((swp_flags & SWP_AGG_NOPOSCHANGE) != SWP_AGG_NOPOSCHANGE) ||
+             (swp_flags & (SWP_HIDEWINDOW | SWP_SHOWWINDOW | SWP_STATECHANGED | SWP_FRAMECHANGED)))
+             invalidate_dce( win, &old_rects.window );
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 2d012d0141c0fe3c1a62715a1259f48fe8c91dc3..d51bff5926d128ff2fe8f72d875a08ae19e71754 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -654,7 +654,9 @@ static void sync_window_region( struct x11drv_win_data *data, HRGN win_region )
+     HRGN hrgn = win_region;
+ 
+     if (!data->whole_window) return;
+-    if (client_side_graphics) return; /* use surface shape instead */
++    /* a window with a surface takes its shape from the surface; one drawn
++     * directly (a client surface over its client area) has none */
++    if (client_side_graphics && !data->client_window) return;
+     data->shaped = FALSE;
+ 
+     if (hrgn == (HRGN)1)  /* hack: win_region == 1 means retrieve region from server */
+-- 
+2.56.1
+
