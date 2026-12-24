@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: jfacemyer <1776340+jfacemyer@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:00:00 -0500
+Subject: [PATCH] winex11: Size a window maximized while unmapped before mapping it, on Muffin.
+
+A window that is maximized while it is unmapped was mapped at its restored
+size with _NET_WM_STATE already maximized, leaving the window manager to
+resize it. Muffin (Cinnamon's window manager) resizes it while mapping it,
+and may then keep showing the image of the old size: Affinity, started
+maximized, filled only part of the screen, though its window had the right
+size and contents. With Muffin 6.6.3 that was 14 of 24 starts. A resize by
+the window manager soon after mapping shows the same stale image, so
+maximizing the window once it is mapped does not help.
+
+Give such a window its maximized size before it is mapped, so that Muffin
+has nothing to resize.
+
+Do so only on Muffin, by the name it publishes on its
+_NET_SUPPORTING_WM_CHECK window. KWin takes the size a window is mapped
+at as the size to restore it to: with this on KWin, a window restored by
+KWin itself came back at a size KWin picked instead of the one it had
+been saved with.
+---
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -3523,6 +3523,55 @@
+ }
+ 
+ 
++static int wm_check_error( Display *display, XErrorEvent *event, void *arg )
++{
++    return 1;
++}
++
++/* check if the window manager is Muffin, Cinnamon's, from the name it publishes */
++static BOOL is_wm_muffin( Display *display )
++{
++    unsigned long count, remaining;
++    unsigned char *prop = NULL;
++    Window check = 0;
++    BOOL ret = FALSE;
++    Atom type;
++    int format;
++
++    if (!XGetWindowProperty( display, DefaultRootWindow( display ), x11drv_atom(_NET_SUPPORTING_WM_CHECK), 0, 1,
++                             False, XA_WINDOW, &type, &format, &count, &remaining, &prop ))
++    {
++        if (type == XA_WINDOW && format == 32 && count) check = *(Window *)prop;
++        if (prop) XFree( prop );
++    }
++    if (!check) return FALSE;
++
++    /* the window is stale if the window manager is gone */
++    prop = NULL;
++    X11DRV_expect_error( display, wm_check_error, NULL );
++    if (!XGetWindowProperty( display, check, x11drv_atom(_NET_WM_NAME), 0, 64, False, x11drv_atom(UTF8_STRING),
++                             &type, &format, &count, &remaining, &prop ))
++    {
++        /* Xlib null-terminates the value */
++        if (type == x11drv_atom(UTF8_STRING) && format == 8 && prop) ret = !!strstr( (char *)prop, "Muffin" );
++        if (prop) XFree( prop );
++    }
++    if (X11DRV_check_error()) ret = FALSE;
++
++    TRACE( "window manager is %sMuffin\n", ret ? "" : "not " );
++    return ret;
++}
++
++/* Muffin may keep showing the image of the old size when a window is resized while it is
++ * being mapped, so a window that is maximized while unmapped has to get its size first.
++ * Others are left to size it themselves: KWin would lose the size to restore it to. */
++static BOOL needs_size_before_map( struct x11drv_win_data *data, UINT style )
++{
++    if (!data->managed || (style & WS_MINIMIZE) || !(style & WS_MAXIMIZE) || !(style & WS_VISIBLE)) return FALSE;
++    if (data->pending_state.wm_state != WithdrawnState || data->wm_state_serial) return FALSE;
++    return is_wm_muffin( data->display );
++}
++
+ /***********************************************************************
+  *		WindowPosChanged   (X11DRV.@)
+  */
+@@ -3573,7 +3622,8 @@
+     }
+ 
+     /* don't change position if we are about to minimize or maximize a managed window */
+-    if (!(data->managed && (swp_flags & SWP_STATECHANGED) && (new_style & (WS_MINIMIZE|WS_MAXIMIZE))))
++    if (!(data->managed && (swp_flags & SWP_STATECHANGED) && (new_style & (WS_MINIMIZE|WS_MAXIMIZE))) ||
++        needs_size_before_map( data, new_style ))
+     {
+         sync_window_position( data, swp_flags, &old_rects );
+ #ifdef HAVE_LIBXSHAPE
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -532,6 +532,7 @@
+     XATOM__NET_STARTUP_INFO_BEGIN,
+     XATOM__NET_STARTUP_INFO,
+     XATOM__NET_SUPPORTED,
++    XATOM__NET_SUPPORTING_WM_CHECK,
+     XATOM__NET_SYSTEM_TRAY_OPCODE,
+     XATOM__NET_SYSTEM_TRAY_S0,
+     XATOM__NET_SYSTEM_TRAY_VISUAL,
+diff --git a/dlls/winex11.drv/x11drv_main.c b/dlls/winex11.drv/x11drv_main.c
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -132,6 +132,7 @@
+     "_NET_STARTUP_INFO_BEGIN",
+     "_NET_STARTUP_INFO",
+     "_NET_SUPPORTED",
++    "_NET_SUPPORTING_WM_CHECK",
+     "_NET_SYSTEM_TRAY_OPCODE",
+     "_NET_SYSTEM_TRAY_S0",
+     "_NET_SYSTEM_TRAY_VISUAL",
